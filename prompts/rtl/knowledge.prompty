@@ -1,0 +1,27 @@
+---
+name: rtl/knowledge
+description: Added last, followed by what the knowledge service found, on every RTL write it returned something for.
+metadata:
+  version: 1
+  used_by: agents/rtl_agent/rtl_generator.py
+  notes: The knowledge service is given the RTL worker's state (agents/rtl_agent/rtl_knowledge.py).
+template:
+  format:
+    kind: jinja2
+  parser:
+    kind: prompty
+---
+
+
+KNOWLEDGE
+The text below was looked up for this request by the knowledge service.
+It was given the specification, the current RTL (if any) and the problems
+found in it. The text holds any of: known errors (message, cause, fix),
+files of earlier designs that do a similar job, and sections of the VHDL
+standard and the Vivado user guides. Use it to write this design
+correctly and, when "lint_issues" are given, to find their cause and fix.
+It is reference material, not a second specification: code in it comes
+from other designs, so never copy their entity, names, widths, ports or
+arithmetic. Where it disagrees with the spec or the DESIGN RULES, the
+spec and the DESIGN RULES win.
+

@@ -14,6 +14,7 @@ from langgraph.types import Command
 
 from agents.implementation_agent.implementation_agent import run_implementation
 from agents.orchestrator_agent import human_input, project_writer
+from agents.orchestrator_agent.guard import already_passed as guard_already_passed
 from agents.orchestrator_agent.guard import blamed_helper_first as guard_blamed_helper_first
 from agents.orchestrator_agent.guard import rtl_not_finished as guard_rtl_not_finished
 from agents.orchestrator_agent.state import Stage
@@ -69,9 +70,11 @@ def make_tools() -> list:
         test_vectors_out.csv during simulation. The testbench agent is told which run
         this is, whether it is its 1st, 2nd, ... call for it, how its earlier calls went,
         and is handed the testbench it delivered last time so a retry revises it
-        instead of starting over. Not run while the last failure blames another
-        helper that still has a call left (guard.blamed_helper_first)."""
-        blocked = guard_blamed_helper_first(runtime, Stage.GENERATE_TESTBENCH)
+        instead of starting over. Not run while the current testbench has passed
+        a simulation (guard.already_passed), nor while the last failure blames
+        another helper that still has a call left (guard.blamed_helper_first)."""
+        blocked = guard_already_passed(runtime, Stage.GENERATE_TESTBENCH) or \
+            guard_blamed_helper_first(runtime, Stage.GENERATE_TESTBENCH)
         if blocked:
             return blocked
         s = runtime.state
@@ -85,9 +88,11 @@ def make_tools() -> list:
         test_vectors_in.csv (stimulus) + test_vectors_out.csv (expected). The test vector
         agent is told which run this is, whether it is its 1st, 2nd, ... call for it, and
         how its earlier calls went. run_dir (2nd input) is None: the agent names it.
-        Not run while the last failure blames another helper that still has a call
-        left (guard.blamed_helper_first)."""
-        blocked = guard_blamed_helper_first(runtime, Stage.GENERATE_TEST_VECTORS)
+        Not run while the current test vectors have passed a simulation
+        (guard.already_passed), nor while the last failure blames another helper
+        that still has a call left (guard.blamed_helper_first)."""
+        blocked = guard_already_passed(runtime, Stage.GENERATE_TEST_VECTORS) or \
+            guard_blamed_helper_first(runtime, Stage.GENERATE_TEST_VECTORS)
         if blocked:
             return blocked
         s = runtime.state

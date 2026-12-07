@@ -11,7 +11,7 @@ import pytest
 from langchain_core.language_models.fake_chat_models import FakeListChatModel
 from langchain_core.messages import AIMessage
 
-from agents.rtl_agent.rtl_agent import RTLAgent
+from agents.rtl_agent.rtl_agent import NOT_COMPILED, RTLAgent
 from agents.rtl_agent.rtl_decider import Decision, RTLDecider
 from agents.rtl_agent.rtl_generator import RTLGenerator, parse_rtl_response
 from agents.rtl_agent.rtl_skill_loader import RTLSkillLoader
@@ -41,9 +41,10 @@ class FakeGenerator(RTLGenerator):
         self.calls: list[dict] = []
 
     def generate(self, spec, skills=None, previous_rtl=None, lint_issues=None, attempt=1, attempt_history=None,
-                 starting_rtl=None):
+                 starting_rtl=None, knowledge=None):
         self.calls.append({"skills": dict(skills or {}), "previous": previous_rtl, "lint_issues": list(lint_issues or []),
-                           "attempt": attempt, "attempt_history": list(attempt_history or []), "starting": starting_rtl})
+                           "attempt": attempt, "attempt_history": list(attempt_history or []), "starting": starting_rtl,
+                           "knowledge": knowledge})
         return self.rtls.pop(0) if len(self.rtls) > 1 else self.rtls[0]
 
 
@@ -85,10 +86,11 @@ def fake_linter(results):
     return lint
 
 
-def make_agent(rtls, lints, decider=None, loader=None, max_iterations=6, examples=None):
+def make_agent(rtls, lints, decider=None, loader=None, max_iterations=6, examples=None, knowledge=None):
     tools = RTLAgentTools(generator=FakeGenerator(rtls), decider=decider or FakeDecider(),
                           skill_loader=loader or FakeSkillLoader(), linter=fake_linter(lints),
-                          examples=examples or (lambda spec: {}))
+                          examples=examples or (lambda spec: {}),
+                          knowledge=knowledge or (lambda state: None))    # never the real knowledge service
     return RTLAgent(tools=tools, max_iterations=max_iterations)
 
 
@@ -234,6 +236,126 @@ def test_finalize_is_blocked_while_lint_issues_exist():
     assert agent.tools.generator.calls[1]["lint_issues"] == DIRTY["issues"]  # the guarded finalize became a fix
 
 
+# ── knowledge service before every write ─────────────────────────────────
+
+COMPILE_ERROR = {"compiler": "xvhdl", "issues": [
+    {"code": "compile_error", "detail": "ERROR: [VRFC 10-4982] syntax error near 'end' [design.vhd:14]"}]}
+
+
+FOUND_FOR_WRITE = [{"kind": "example", "number": None, "title": "counter | src/counter.vhd", "pages": None,
+                    "text": "entity counter is"}]
+FOUND_FOR_FIX = [{"kind": "known_error", "number": "1.7", "title": "missing semicolon", "pages": None,
+                  "text": "Cause. Line 13 has no semicolon."}]
+
+
+def fake_knowledge(asked: list):
+    """Stands in for the knowledge service: one look-up record per write, from
+    the state it is handed (an example for the first write, a known error for a fix)."""
+    def knowledge(state):
+        asked.append(state)
+        fixing = bool((state.get("lint") or {}).get("issues"))
+        return {"question": "Fix this compiler error" if fixing else "Write the RTL", "sent_chars": 900,
+                "found": FOUND_FOR_FIX if fixing else FOUND_FOR_WRITE, "seconds": 5.0, "error": None}
+    return knowledge
+
+
+def test_every_write_carries_what_the_knowledge_service_found():
+    asked: list[dict] = []
+    agent = make_agent([BAD_RTL, GOOD_RTL], [COMPILE_ERROR, CLEAN], knowledge=fake_knowledge(asked))
+    out = agent.run(SPEC)
+    assert out["status"] == RTLStatus.COMPLETE.value and out["warnings"] == []
+    first, fix = agent.tools.generator.calls
+    assert first["knowledge"] == "--- EXAMPLE DESIGN: counter | src/counter.vhd\nentity counter is"   # the first write too
+    assert fix["knowledge"] == "--- KNOWN ERROR: 1.7 missing semicolon\nCause. Line 13 has no semicolon."
+    before_write, before_fix = asked                                          # the service is handed the state itself
+    assert before_write["spec"] == SPEC and before_write["rtl"] is None and before_write["skills"] == SKILLS
+    assert before_fix["rtl"] == BAD_RTL and before_fix["lint"]["issues"] == COMPILE_ERROR["issues"]
+
+
+def test_the_state_keeps_what_was_found_for_the_latest_write():
+    from agents.rtl_agent.state import initial_state
+
+    agent = make_agent([BAD_RTL, GOOD_RTL], [COMPILE_ERROR, CLEAN], knowledge=fake_knowledge([]))
+    final = agent.graph.invoke(initial_state(SPEC))
+    assert final["knowledge"]["found"] == FOUND_FOR_FIX and final["knowledge"]["error"] is None
+    untouched = make_agent([GOOD_RTL], [CLEAN])                               # a tool that returns nothing
+    assert untouched.graph.invoke(initial_state(SPEC))["knowledge"] is None
+
+
+def test_each_look_up_is_recorded_in_the_run_for_the_ui(tmp_path):
+    from observability.agent_run import observe_run
+    from observability.run_store import AgentRunStore
+
+    store = AgentRunStore(tmp_path / "runs.db")
+    agent = make_agent([BAD_RTL, GOOD_RTL], [COMPILE_ERROR, CLEAN], knowledge=fake_knowledge([]))
+    with observe_run("rtl_agent", {}, store=store) as run:
+        run.set_result(agent.run(SPEC))
+    events = [e for e in store.get_run(run.run_id)["events"] if e["event_type"] == "knowledge"]
+    assert [e["status"] for e in events] == ["ok", "ok"]                      # one per write: the first one, then the fix
+    assert [e["data"] for e in events] == [                                   # round = the planner step that chose the write
+        {"stage": "generate_rtl", "round": 2, "question": "Write the RTL", "sent_chars": 900,
+         "found": FOUND_FOR_WRITE, "seconds": 5.0, "error": None},
+        {"stage": "generate_rtl", "round": 3, "question": "Fix this compiler error", "sent_chars": 900,
+         "found": FOUND_FOR_FIX, "seconds": 5.0, "error": None},
+    ]
+
+
+def test_knowledge_service_failure_is_one_warning_not_a_failure(tmp_path):
+    from observability.agent_run import observe_run
+    from observability.run_store import AgentRunStore
+
+    def down(state):
+        return {"question": "Write the RTL", "sent_chars": 900, "found": [], "seconds": 2.0,
+                "error": "The knowledge service is not running"}
+
+    store = AgentRunStore(tmp_path / "runs.db")
+    agent = make_agent([BAD_RTL, BAD_RTL, GOOD_RTL],
+                       [COMPILE_ERROR, {"compiler": "xvhdl", "issues": [{"code": "compile_error", "detail": "other"}]},
+                        CLEAN], knowledge=down)
+    with observe_run("rtl_agent", {}, store=store) as run:
+        out = agent.run(SPEC)
+    assert out["status"] == RTLStatus.COMPLETE.value
+    assert [w for w in out["warnings"] if "knowledge service not used" in w] == [
+        "knowledge service not used: The knowledge service is not running"]   # said once, not once per round
+    assert all(not c["knowledge"] for c in agent.tools.generator.calls)
+    events = [e for e in store.get_run(run.run_id)["events"] if e["event_type"] == "knowledge"]
+    assert [e["status"] for e in events] == ["error", "error", "error"]       # the UI can show every failed look-up
+
+
+def test_a_crashing_knowledge_tool_does_not_stop_the_run():
+    def crash(state):
+        raise RuntimeError("boom")
+
+    agent = make_agent([BAD_RTL, GOOD_RTL], [COMPILE_ERROR, CLEAN], knowledge=crash)
+    out = agent.run(SPEC)
+    assert out["status"] == RTLStatus.COMPLETE.value
+    assert out["warnings"] == ["knowledge service not used: boom"]
+
+
+def test_the_generator_adds_the_knowledge_text_to_every_request_it_is_given_for():
+    from prompts.library import get_prompt
+
+    class Spy(FakeListChatModel):
+        seen: list = []
+
+        def _call(self, messages, *args, **kwargs):
+            Spy.seen.append(messages)
+            return super()._call(messages, *args, **kwargs)
+
+    Spy.seen = []
+    gen = RTLGenerator(llm=Spy(responses=['{"entity_name": "counter4", "code": "x"}'] * 5))
+    gen.generate(SPEC, knowledge="EXAMPLE: counter")                         # the first write
+    gen.generate(SPEC, previous_rtl=BAD_RTL, lint_issues=COMPILE_ERROR["issues"], knowledge="CAUSE: line 13")   # a fix
+    gen.generate(SPEC, attempt=2, attempt_history=EARLIER, starting_rtl=GOOD_RTL, knowledge="RULE: 10.2")       # a retry
+    gen.generate(SPEC)                                                       # nothing found: no block
+    gen.generate(SPEC, previous_rtl=BAD_RTL, lint_issues=COMPILE_ERROR["issues"], knowledge="")
+    first_write, fix, retry, bare_write, bare_fix = (messages[0].content for messages in Spy.seen)
+    assert first_write.endswith(get_prompt("rtl/knowledge") + "EXAMPLE: counter")  # always the last block of the request
+    assert fix.endswith(get_prompt("rtl/knowledge") + "CAUSE: line 13") and "You are now FIXING" in fix
+    assert retry.endswith(get_prompt("rtl/knowledge") + "RULE: 10.2") and "REVISE that code" in retry
+    assert get_prompt("rtl/knowledge") not in bare_write and get_prompt("rtl/knowledge") not in bare_fix
+
+
 # ── failures and limits ──────────────────────────────────────────────────
 
 def test_skill_loader_failure_is_a_warning_not_a_failure():
@@ -245,12 +367,34 @@ def test_skill_loader_failure_is_a_warning_not_a_failure():
     assert agent.tools.generator.calls[0]["skills"] == {}
 
 
+NO_COMPILER = {"compiler": None, "issues": []}          # what lint_rtl answers when Vivado could not be loaded
+
+
+def test_rtl_the_compiler_never_saw_is_complete_but_says_so():
+    """Run 964f9ce2 (2026-11-25): the server could not load Vivado, every
+    run_xvhdl failed in 13 ms and the RTL ended COMPLETE with nothing saying
+    it was never compiled."""
+    out = make_agent([GOOD_RTL], [NO_COMPILER]).run(SPEC)
+    assert out["status"] == RTLStatus.COMPLETE.value and out["lint"] == NO_COMPILER
+    assert out["warnings"] == [NOT_COMPILED] and "NOT compiled" in NOT_COMPILED
+
+
+def test_the_not_compiled_warning_is_written_once_and_dropped_when_a_later_round_compiles():
+    def uncompiled(detail):
+        return {"compiler": None, "issues": [{"code": "name_mismatch", "detail": detail}]}
+    out = make_agent([BAD_RTL, BAD_RTL, GOOD_RTL], [uncompiled("one"), uncompiled("two"), NO_COMPILER]).run(SPEC)
+    assert out["status"] == RTLStatus.COMPLETE.value and out["warnings"] == [NOT_COMPILED]   # three rounds, one line
+    out = make_agent([BAD_RTL, GOOD_RTL], [uncompiled("one"), CLEAN]).run(SPEC)
+    assert out["status"] == RTLStatus.COMPLETE.value and out["warnings"] == []               # the final file was compiled
+
+
 def test_generator_failure_fails_the_run():
     class Exploding(FakeGenerator):
         def generate(self, *a, **k):
             raise RuntimeError("llm down")
     tools = RTLAgentTools(generator=Exploding([GOOD_RTL]), decider=FakeDecider(),
-                          skill_loader=FakeSkillLoader(), linter=fake_linter([CLEAN]), examples=lambda spec: {})
+                          skill_loader=FakeSkillLoader(), linter=fake_linter([CLEAN]), examples=lambda spec: {},
+                          knowledge=lambda state: None)
     out = RTLAgent(tools=tools).run(SPEC)
     assert out["status"] == RTLStatus.FAILED.value and "llm down" in out["error"]
 
@@ -489,7 +633,7 @@ def test_valid_chain_registers_with_odd_names_are_not_mistaken_for_the_output_fl
 
 
 def test_compiler_follow_on_errors_are_hidden_so_the_root_causes_stand_out():
-    from agents.lint_utils import compiler_errors
+    from agents.utils.lint_utils import compiler_errors
     src = "\n".join(f"line{n}" for n in range(1, 340))
     out = "\n".join([
         "ERROR: [VRFC 10-4982] syntax error near ';' [C:/tmp/tmpab12cd/timing_recovery.vhd:241]",
@@ -525,7 +669,7 @@ def test_linter_wants_the_stage_map_note_for_a_pipelined_design():
 
 
 def test_stage_map_skill_is_loaded_for_every_vhdl_edition():
-    from agents.vhdl_version import skill_matches_version
+    from agents.utils.vhdl_version import skill_matches_version
     assert skill_matches_version("pipeline_stage_map.md", "93")
     assert skill_matches_version("pipeline_stage_map.md", "2008")
 
@@ -1458,6 +1602,22 @@ def test_a_number_that_does_not_fit_its_width_is_reported_with_the_register_to_w
                                  "if a'length > 65535 then b <= to_unsigned(x, 4); end if;") == []
 
 
+def test_a_number_with_its_real_value_in_the_comment_is_told_to_be_worked_out_again():
+    """phase_offset_estimator (2026-11-30): `to_signed(5412098, CORDIC_F)  -- atan(0.5) = 0.4636476090`
+    in 20 bits came back unchanged for 9 fix rounds while the message ended
+    "Do not just change the number". With the real value beside it the fix is
+    the same value on a scale that fits."""
+    from agents.rtl_agent.lint.rtl_linter import _literal_width_issues
+    code = ("constant CORDIC_F : integer := 20;\n"
+            "constant A1 : signed(CORDIC_F-1 downto 0) := to_signed(5412098, CORDIC_F);  -- i=1: atan(0.5) = 0.4636476090\n"
+            "constant BIG : signed(CORDIC_F-1 downto 0) := to_signed(5412098, CORDIC_F);  -- gain 3.5\n")
+    a1, big = (i["detail"] for i in _literal_width_issues(code))
+    assert "re-compute this number on the smaller scale, round(0.4636476090 * 2**18) = 121542," in a1
+    assert "Do not just change the number" not in a1
+    # 3.5 does not fit 20 bits at 1.0 = 2**18 either: the formula is given, no number
+    assert "round(3.5 * 2**18), and re-compute" in big
+
+
 def test_width_fix_follows_the_value_to_the_register_it_is_stored_in():
     """timing_recovery 11:17 (2026-11-03): the check told `v_next` (17 bits) to
     resize to 17, but v_next then went into the 16-bit v_s12 and the next
@@ -1892,7 +2052,7 @@ def test_each_different_missing_name_is_a_root_compiler_error():
     """timing_recovery 16:03 (2026-11-02): seven stage-1 registers were never
     declared; xvhdl listed all seven on lines 278-284, the filter kept one and
     hid six as follow-ons, and the model fixed none of them."""
-    from agents.lint_utils import compiler_errors
+    from agents.utils.lint_utils import compiler_errors
     src = "\n".join(f"line{n}" for n in range(1, 300))
     names = ["mu_s1", "eta_s1", "v_s1", "acc_s1", "y_prev_i_s1", "y_prev_q_s1", "strobe_s1"]
     out = "\n".join(f"ERROR: [VRFC 10-2989] '{n}' is not declared [C:/tmp/tmpab12cd/t.vhd:{278 + k}]"
@@ -2250,6 +2410,20 @@ def test_xelab_that_cannot_run_leaves_the_xvhdl_result(monkeypatch):
     assert rtl_linter._compile("entity t is end;", "t", "93") == ("xvhdl", [])
 
 
+def test_compile_step_names_no_compiler_when_vivado_cannot_be_loaded(monkeypatch):
+    """The exact answer of run 964f9ce2: lint_rtl then reports compiler None,
+    which the RTL worker turns into its NOT_COMPILED warning."""
+    from agents.rtl_agent.lint import rtl_linter
+
+    xelab_calls = []
+    monkeypatch.setattr(rtl_linter, "mcp_write_files", lambda *a, **k: None)
+    monkeypatch.setattr(rtl_linter, "mcp_run_xvhdl", lambda *a, **k: [{
+        "status": "error", "stdout": "", "errors_found": -1, "error_class": "environment",
+        "stderr": "Vivado environment not available: failed to source ['C:\\\\Xilinx\\\\Vivado\\\\2020.1\\\\settings64.sh']"}])
+    monkeypatch.setattr(rtl_linter, "mcp_run_xelab", lambda *a, **k: xelab_calls.append(a) or {"status": "ok"})
+    assert rtl_linter._compile("entity t is end;", "t", "93") == (None, []) and not xelab_calls
+
+
 FARROW_WIDTHS = (
     "constant I_W : integer := 12;\nconstant D_W : integer := 13;\nconstant E_W : integer := 26;\n"
     "constant V2_W : integer := 16;\n"
@@ -2407,6 +2581,35 @@ def test_a_missing_example_folder_is_a_warning_and_the_rules_are_still_used():
     assert any("worked example not loaded" in w for w in out["warnings"])
 
 
+class _OneExampleOnDisk:
+    """Stands in for the loader that reads skills/RTL_EXAMPLES."""
+    def __init__(self, folder):
+        pass
+
+    def load(self):
+        return {"timing.md": "applies_when: gardner\ncode"}
+
+
+def test_the_worked_example_can_be_switched_off_in_the_settings_file(monkeypatch):
+    """RTL_WORKED_EXAMPLES=off: the RTL worker gets the rule files and the
+    knowledge service only. Nothing is read from skills/RTL_EXAMPLES."""
+    from agents.rtl_agent import rtl_examples
+    monkeypatch.setattr(rtl_examples, "SkillLoader", lambda folder: pytest.fail("no read expected"))
+    for value in ("off", " OFF ", "false", "0", "no"):
+        monkeypatch.setenv(rtl_examples.EXAMPLES_SWITCH, value)
+        assert rtl_examples.examples_for(TIMING_SPEC) == {}
+
+
+def test_the_worked_example_is_shown_unless_it_is_switched_off(monkeypatch):
+    from agents.rtl_agent import rtl_examples
+    monkeypatch.setattr(rtl_examples, "SkillLoader", _OneExampleOnDisk)
+    monkeypatch.delenv(rtl_examples.EXAMPLES_SWITCH, raising=False)
+    assert rtl_examples.examples_for(TIMING_SPEC) == {"WORKED EXAMPLE timing.md": "code"}
+    for value in ("", "on", "yes", "1"):
+        monkeypatch.setenv(rtl_examples.EXAMPLES_SWITCH, value)
+        assert rtl_examples.examples_for(TIMING_SPEC) == {"WORKED EXAMPLE timing.md": "code"}
+
+
 def test_the_shipped_timing_recovery_example_fits_the_task_spec_and_follows_the_static_rules():
     """The file on disk: it is picked for the Task 2 spec text, its stage map
     is there, and the five mistakes it exists to prevent are not in its code."""
@@ -2428,3 +2631,82 @@ def test_the_shipped_timing_recovery_example_fits_the_task_spec_and_follows_the_
     rtl = {"code": code, "notes": [text[text.index("stage map:"):text.index("What each row does")]]}
     assert _static_checks(spec, rtl) == [] and _stage_map_issues(rtl) == [] and _pipeline_stage_skip_issues(code) == []
 
+
+
+def test_too_many_operator_versions_is_explained_and_the_corrected_line_is_given():
+    from agents.utils.lint_utils import compiler_errors
+
+    source = "\n".join(["architecture rtl of d is", "begin",
+                        '    r0_int := to_integer(unsigned(s_axis_tdata(1) & "0"));   -- weight 2',
+                        "    y <= a + b;"])
+    many = ('ERROR: [VRFC 10-724] found \'4\' definitions of operator "&", cannot determine exact overloaded '
+            'matching definition for "&" [C:/tmp/x/d.vhd:3]')
+    detail = compiler_errors(many, source, 1)[0]["detail"]
+    assert '>> line 3: r0_int := to_integer(unsigned(s_axis_tdata(1) & "0"));' in detail
+    assert "NOT a missing conversion" in detail
+    assert 'Corrected line: `r0_int := to_integer(unsigned\'(s_axis_tdata(1) & "0"));`' in detail
+    # "found '0' definitions" is the other mistake (nothing fits): no such advice
+    none = many.replace("'4'", "'0'").replace('"&"', '"+"').replace(":3]", ":4]")
+    assert "[" not in compiler_errors(none, source, 1)[0]["detail"].split(">> line 4:")[1]
+    # the operator is not directly inside a conversion: the meaning, but no made-up line
+    loose = compiler_errors(many, source.replace('unsigned(s_axis_tdata(1) & "0")', 'f(x) & "0"'), 1)[0]["detail"]
+    assert "NOT a missing conversion" in loose and "Corrected line" not in loose
+
+
+def test_a_number_given_to_one_bit_of_a_vector_is_told_to_declare_a_table():
+    from agents.utils.lint_utils import compiler_errors
+
+    source = "\n".join(["architecture rtl of d is",
+                        "  signal metrics : std_logic_vector(3 downto 0);",
+                        "begin",
+                        "    metrics(0) <= (others => '0');",
+                        "    metrics(1) <= to_unsigned(127, 7);"])
+    aggregate = ("ERROR: [VRFC 10-1478] type of aggregate cannot be determined without context ; "
+                 "0 visible types match here [C:/tmp/x/d.vhd:4]")
+    number = "ERROR: [VRFC 10-3763] type error near 'to_unsigned' ; expected type 'std_ulogic' [C:/tmp/x/d.vhd:5]"
+    first, second = (i["detail"] for i in compiler_errors(aggregate + "\n" + number, source, 1))
+    assert "`metrics` is declared as ONE vector, `std_logic_vector(3 downto 0)`, so `metrics(0)` is ONE bit" in first
+    assert "type metrics_t is array (0 to N-1) of unsigned(W-1 downto 0);" in first
+    assert "so `metrics(1)` is ONE bit" in second
+    # declared as a table already: the cause is something else, nothing is added
+    table = source.replace("signal metrics : std_logic_vector(3 downto 0);",
+                           "type metrics_t is array (0 to 3) of unsigned(6 downto 0);\n  signal metrics : metrics_t;")
+    shifted = number.replace(":5]", ":6]")
+    assert compiler_errors(shifted, table, 1)[0]["detail"].endswith(">> line 6: metrics(1) <= to_unsigned(127, 7);")
+
+
+def test_a_comparison_given_to_a_std_logic_gets_both_correct_ways_to_write_it():
+    from agents.utils.lint_utils import compiler_errors
+
+    source = "\n".join(["architecture rtl of d is",
+                        "  signal out_count : unsigned(5 downto 0);",
+                        "  signal m_axis_tlast_i : std_logic;",
+                        "  signal hit : boolean;",
+                        "begin",
+                        "    m_axis_tlast_i  <= (out_count = 31);",
+                        "    hit <= (out_count = wrong_type);"])
+    message = ('ERROR: [VRFC 10-724] found \'0\' definitions of operator "=", cannot determine exact overloaded '
+               'matching definition for "=" [C:/tmp/x/d.vhd:%d]')
+    detail = compiler_errors(message % 6, source, 1)[0]["detail"]
+    assert "a comparison gives true/false (BOOLEAN) and `m_axis_tlast_i` is a std_logic" in detail
+    assert "`if out_count = 31 then m_axis_tlast_i <= '1'; else m_axis_tlast_i <= '0'; end if;`" in detail
+    assert "`m_axis_tlast_i <= '1' when out_count = 31 else '0';`" in detail
+    # the target is a boolean: the comparison itself has mixed types, this advice would be wrong
+    assert compiler_errors(message % 7, source, 1)[0]["detail"].endswith(">> line 7: hit <= (out_count = wrong_type);")
+
+
+def test_the_tables_and_phases_rule_file_is_loaded_for_both_editions_and_has_one_writer_per_signal():
+    from pathlib import Path
+
+    from agents.utils.vhdl_version import skill_matches_version
+
+    assert skill_matches_version("tables_and_phases.md", "93") and skill_matches_version("tables_and_phases.md", "2008")
+    text = (Path(__file__).resolve().parents[1] / "skills" / "RTL" / "tables_and_phases.md").read_text(encoding="utf-8")
+    example = text.split("## Complete small example", 1)[1]
+    assert "type table_t is array (0 to N_IN-1) of unsigned(7 downto 0);" in example
+    # 2026-12-02: the phases are the tested FRAME PART (p_frame), the maths are p_math
+    ctrl, work = example.split("p_math : process", 1)
+    ctrl = ctrl.split("p_frame : process", 1)[1]
+    counters = r"\b(phase|in_cnt|work_cnt|out_cnt)\s*<="
+    assert re.search(counters, ctrl) and not re.search(r"\b(table(\(\w+\))?|sum)\s*<=", ctrl)
+    assert re.search(r"\btable(\(\w+\))?\s*<=", work) and not re.search(counters, work)

@@ -1,0 +1,51 @@
+---
+name: testbench/retry
+description: Added when the manager AI calls the testbench worker again for the same job (attempt 2, 3, ...) and says how the earlier attempts went.
+metadata:
+  version: 1
+  used_by: agents/testbench_agent/orchestrator_feedback.py
+inputs:
+- name: ATTEMPT
+  kind: string
+  description: 'which attempt this is: 2, 3, ...'
+  required: true
+template:
+  format:
+    kind: jinja2
+  parser:
+    kind: prompty
+---
+
+
+This is attempt {{ATTEMPT}} for this requirement: your earlier attempt(s)
+were not accepted. The user message carries "attempt_history", one entry
+per earlier attempt: {"attempt", "status", "error", "issues"} — "issues"
+are the lint/compiler problems that remained when that attempt stopped.
+
+An entry may also have "downstream": a later simulation failed and blamed
+this testbench. Its "failures" quote what went wrong ("cycle N: port
+expected X got Y", a file that could not be opened, a missing PASSED/FAILED
+marker) and "suggested_fix" says what to change. Fix that first — a clean
+lint was not enough last time. Remember the expected values come from
+test_vectors_out.csv: fix how the testbench reads, times and compares them,
+not the values themselves.
+A "downstream" note may carry "fixed_rule": a reading of the log made by
+code, not by a model (a handshake flag compared cycle by cycle, a log cut
+at the size limit, a hold loop that waits on idle rows). It overrides the
+note's own "summary" and "suggested_fix": do exactly what it says first.
+A "downstream" note may also carry the evidence itself: "failing_beats",
+one entry per failing output beat with "input_row" (the test_vectors_in.csv
+row that carried the beat), "expected_row" (the test_vectors_out.csv row
+the testbench compared against) and "line" (the log line as printed); and
+"log_excerpt", the first error lines of the simulation (or compiler) log.
+Use them to check which CSV row your compare really used and when: if
+"line" names a beat or cycle whose "expected_row" is not the row the spec's
+latency and handshake put there, the compare timing or row order is wrong.
+A "downstream" note with "second_opinion": true means the RTL was blamed
+first and rewritten without effect, so the fault may be in this testbench
+after all: check what its "summary" asks for (compare order, latency,
+handshake inputs). An entry may also have "human_note": what the person
+running the flow said to do. Follow it.
+
+Avoid every listed problem from the start of this testbench. A testbench
+that repeats any of them will be rejected again.

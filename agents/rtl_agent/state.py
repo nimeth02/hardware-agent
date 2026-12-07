@@ -54,6 +54,7 @@ class RTLAgentState(TypedDict, total=False):
     skills_loaded: bool           # True once load_skills ran (even if the library was empty)
     rtl: dict | None              # latest design {entity_name, code, notes}
     lint: dict | None             # linter result for `rtl`: {compiler, issues}; None until linted
+    knowledge: dict | None        # what the knowledge service found for the latest write (record: rtl_knowledge.py)
 
     # --- stall detection (guardrail) ---
     lint_signature: str | None    # fingerprint of the issues after the last lint
@@ -80,6 +81,7 @@ def initial_state(spec: dict, requirement_id: str | None = None, attempt: int = 
         "skills_loaded": False,
         "rtl": None,
         "lint": None,
+        "knowledge": None,
         "lint_signature": None,
         "stall_count": 0,
         "status": RTLStatus.RUNNING.value,

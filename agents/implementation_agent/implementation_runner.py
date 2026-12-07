@@ -10,7 +10,7 @@ import re
 from langchain_mcp_adapters.tools import load_mcp_tools
 
 from agents.implementation_agent.state import BATCH_TIMEOUT_S
-from agents.mcp_utils import mcp_read_files, run_sync, tool_json
+from agents.utils.mcp_utils import mcp_read_files, run_sync, tool_json
 from services.mcp_client import get_mcp_client
 
 REPORTS_DIR = "impl_out"
@@ -65,6 +65,62 @@ def parse_utilization(text: str) -> dict:
     }
 
 
+# ── the slow steps (impl_out/slow_paths.rpt, written by script_writer.SLOW_PATHS_TCL) ──
+
+SLOW_PATHS_NAME = "slow_paths.rpt"
+MAX_SLOW_STEPS = 8          # most steps listed in the note; the rest are counted
+_BIT_RE = re.compile(r"\[\d+\]")
+# what Vivado adds to a register's name: copies it made itself, numbered pieces
+_VIVADO_ENDING_RE = re.compile(r"(?:_lopt_replica|_replica|_rep)(?:__\d+)?$|__\d+$")
+
+
+def register_of(pin: str) -> str:
+    """The RTL name behind a Vivado pin: 'acc_i_reg[12]/C' -> 'acc_i',
+    'cfo_r_reg[15]_lopt_replica/D' -> 'cfo_r', 'FSM_onehot_phase_reg[2]/C'
+    -> 'phase', 'u1/sum_reg__0/P[3]' -> 'u1/sum'. A port ('s_axis_tdata[3]')
+    keeps its name without the bit number."""
+    cell = pin.rsplit("/", 1)[0] if "/" in pin else pin
+    path, _, name = cell.rpartition("/")
+    name = _BIT_RE.sub("", name)
+    for _ in range(3):                                  # a replica of a numbered piece: both endings
+        name = _VIVADO_ENDING_RE.sub("", name)
+    name = name.removesuffix("_reg").removeprefix("FSM_onehot_").removeprefix("FSM_sequential_")
+    return f"{path}/{name}" if path else name
+
+
+def parse_slow_paths(text: str) -> dict:
+    """{"slow_steps": [...], "slow_steps_total": n, "clock_period_ns": p} from
+    slow_paths.rpt, {} when no path misses the clock period.
+
+    The file has one line per failing end point (one bit of a register). They
+    are grouped into steps: all bits that go from the same register to the
+    same register. One step is {"from", "to", "delay_ns", "over_by_ns",
+    "logic_levels", "bits"} with the numbers of its slowest bit; the steps
+    are sorted slowest first and cut at MAX_SLOW_STEPS."""
+    steps: dict[tuple[str, str], dict] = {}
+    period, worst = None, 0.0
+    for line in text.splitlines():
+        parts = [p.strip() for p in line.split("|")]
+        if line.lstrip().startswith("#") or len(parts) < 6:
+            continue
+        try:
+            slack, levels, delay, requirement = float(parts[0]), int(float(parts[3])), float(parts[4]), float(parts[5])
+        except ValueError:
+            continue
+        key = (register_of(parts[1]), register_of(parts[2]))
+        step = steps.get(key)
+        if step is None or slack < -step["over_by_ns"]:
+            steps[key] = {"from": key[0], "to": key[1], "delay_ns": round(delay, 3), "over_by_ns": round(-slack, 3),
+                          "logic_levels": levels, "bits": (step or {}).get("bits", 0)}
+            if period is None or slack < worst:
+                worst, period = slack, requirement
+        steps[key]["bits"] += 1
+    if not steps:
+        return {}
+    ordered = sorted(steps.values(), key=lambda s: -s["over_by_ns"])
+    return {"slow_steps": ordered[:MAX_SLOW_STEPS], "slow_steps_total": len(ordered), "clock_period_ns": period}
+
+
 def metrics_from_reports(reports: dict[str, str]) -> dict:
     """{report name: text} -> metrics; {} when there are no reports."""
     metrics: dict = {}
@@ -72,6 +128,8 @@ def metrics_from_reports(reports: dict[str, str]) -> dict:
         metrics.update(parse_timing_summary(reports["timing_summary.rpt"]))
     if "utilization.rpt" in reports:
         metrics.update(parse_utilization(reports["utilization.rpt"]))
+    if SLOW_PATHS_NAME in reports:
+        metrics.update(parse_slow_paths(reports[SLOW_PATHS_NAME]))
     if reports:
         metrics["reports"] = sorted(reports)
     return metrics

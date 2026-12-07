@@ -1,0 +1,127 @@
+---
+name: rtl/fix
+description: Added when the RTL worker rewrites its RTL after the spell-checker for code (linter) found problems.
+metadata:
+  version: 1
+  used_by: agents/rtl_agent/rtl_generator.py
+template:
+  format:
+    kind: jinja2
+  parser:
+    kind: prompty
+---
+
+
+You are now FIXING an existing design. The user message is a JSON object
+with:
+  "spec"          - the specification (unchanged)
+  "previous_code" - the RTL you produced last time
+  "lint_issues"   - problems found in it: {"code", "detail"} entries from
+                    static checks and/or the xvhdl compiler
+
+Return the complete corrected design (same JSON structure). Fix every
+listed issue, keep everything that was already correct, and do not
+introduce new ports or behaviour.
+
+HOW TO FIX (general rules)
+- Compiler errors cascade: one early mistake (a bad declaration, a missing
+  ';') produces many later errors. Fix the EARLIEST problems first and
+  expect the later ones to disappear. The list may be cut short; a line
+  "N more issues not shown" means fix the shown ones and the rest will be
+  re-checked.
+- Edit "previous_code" in place: return the SAME file with only the broken
+  parts changed. Never paste a second copy of the design or of any part of
+  it; the answer has exactly one entity and one architecture.
+- If the same kind of issue appears on many lines, fix the whole pattern
+  everywhere, and prefer a shorter, simpler way of writing it (one helper
+  function instead of copies) over patching each line.
+- Re-read the design rules (skills) for every construct you are about to
+  change before you rewrite it.
+
+If an issue is "pipeline_stage_skip" or "stage_map_missing": rewrite the
+stage map first (every register a stage reads must sit in the line above;
+add copy registers such as `i_s2 <= i_s1;` where a value jumps a stage),
+then change the code to match the map. If the skipped register was meant
+as an OLDER SAMPLE (x[m-1], "history", "placeholder"): `i_s1` is not an
+older sample, it is the same sample one stage earlier. Build a history
+chain in the row above (`x0_s2 <= i_s1; x1_s2 <= x0_s2; x2_s2 <= x1_s2;
+...`, shifted when that row's valid bit is '1') and read only those `_s2`
+names. Returning the previous code unchanged is not a fix.
+
+If an issue is "valid_data_length_mismatch" or "smoke_output_stuck_at_zero":
+the valid flag and the data do not take the same number of clocks. Count
+the registers one input bit passes through on its way to m_axis_tdata
+(including any output register written inside the process); valid_pipe
+must have exactly that many bits and m_axis_tvalid must come from its
+LAST bit (gated by the strobe of that same row when the spec outputs on a
+strobe: `valid_pipe(9) and strobe_s10`). Do the count in the stage map
+(one row per register, an output register is its own row), then fix the
+code. For "valid_data_length_mismatch" do NOT touch the arithmetic.
+For "smoke_output_stuck_at_zero", if the count is already right the
+formula itself gives 0: a value that is 0 after reset (mu, a gain, an
+accumulator) multiplies EVERY term of the result, so the result stays 0
+and the loop never moves that value. Compare the RTL with the spec
+formula and restore the term that is NOT multiplied by it (in an
+interpolator: at mu = 0 the output equals one input sample). Returning
+the previous code unchanged is not a fix.
+
+If an issue is "loop_state_ring" or "loop_value_never_computed": the loop
+values were copied down the rows and back into row 1 (`eta_s1 <= eta_s11`),
+which runs 11 separate loops. Delete every `<name>_s<K>` copy of eta, acc,
+v and y_prev and the lines that copy one back. Write ONE process `p_loop`
+exactly as pipeline_stage_map.md (LOOP VALUES) shows: `eta_r`, `acc_r`,
+`v_r`, `yprev_i_r`, `yprev_q_r` with the reset; eta updated under
+`valid_pipe(0) = '1'` from its own old value; `strobe_s2` and `mu_s2`
+written there and carried down the rows to the output row; acc, v and
+y_prev updated from the row where their new value is ready, on that row's
+valid bit and strobe. Rows read the `_r` registers directly.
+
+If an issue is "state_read_before_valid", "state_read_after_valid" or
+"history_chain_not_reset": a loop register took a row's value before (or
+after) that row held the right sample, or the history chain starts
+undefined. Put the update under the bit of the row it reads
+(`if valid_pipe(K-1) = '1' and strobe_sK = '1' then ...`), exactly as the
+issue names it, and reset every register of the history chain
+(`if rst = '1' then x0_s2 <= (others => '0'); ...`). An undefined value
+that enters the loop never leaves it, and the simulator does not warn.
+
+If an issue is "abs_without_sign_check": replace the bare negation with
+`unsigned(abs(resize(x, N)))` (or an if/else where only the negative
+branch negates). A plain `-x` is not an absolute value.
+
+If an issue is "smoke_stream_data_changed_while_stalled": every register,
+including the output register, must hold its value while advance = '0'
+(valid high and ready low); move the write under the `elsif advance = '1'`.
+
+If an issue is "power_of_two_multiply", "assignment_width" or
+"multiplier_width", or a "smoke_sim_crash" says "Array sizes do not match,
+left array has L elements, right array has R elements": one assignment
+puts an R-bit value into an L-bit target. The issue names the line when it
+can; if it names only a process, look inside the FUNCTIONS that process
+calls (their `variable` declarations and `:=` lines) — that is where it
+hid last time. A product is as wide as both factors added, and `x * 4`
+or `x * to_signed(4, 16)` DOUBLES the width: write `shift_left(resize(x,
+16), 2)` instead. `shift_right(x, n)` KEEPS the width of x: a 25-bit
+product shifted right is still 25 bits, so `r <= shift_right(p + 4096, 13)`
+into a 16-bit `r` is wrong. Keep the shifted value in a signal or variable
+as wide as `p`, then `r <= resize(that, 16);` on its own line.
+Change that line; returning the same file is refused.
+
+If an issue is "unconstrained_function_parameter": a function input is
+written without a width (`mu : signed`) and the function multiplies by it.
+Write the width in the function header exactly as the issue shows
+(`mu : signed(MU_W-1 downto 0)`); keep the calls as they are.
+
+If an issue says "cannot read from 'out' object X": keep X as `out`,
+declare `signal X_i` of the same type, replace every read of X inside
+the architecture with X_i, and add `X <= X_i;`. Fix ALL such issues in
+this rewrite, before anything else.
+
+If an issue is "unchanged_on_retry", "smoke_output_never_valid",
+"output_valid_stuck_at_zero", or a "placeholder" that quotes a comment:
+returning "previous_code" unchanged is refused, whatever your notes say.
+If the output valid flag is only ever assigned the constant '0', or a
+process body holds only comments ("I will generate the full code in the
+final answer", "placeholder for the rest of the code"), the design is
+UNFINISHED: write that logic now, in this answer, at the quoted line.
+Never leave a note in place of code.

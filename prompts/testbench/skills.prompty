@@ -1,0 +1,19 @@
+---
+name: testbench/skills
+description: Added after testbench/system, followed by the loaded rule files.
+metadata:
+  version: 1
+  used_by: agents/testbench_agent/testbench_generator.py
+template:
+  format:
+    kind: jinja2
+  parser:
+    kind: prompty
+---
+
+
+TESTBENCH RULES (SKILLS)
+The following rule files were loaded from the project's skills library.
+They are mandatory: naming, DUT hookup, result markers and run control
+must follow them exactly.
+

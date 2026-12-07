@@ -1,5 +1,6 @@
 # agents/test_vector_agent/test_vector_generator_agent/test_vector_generator.py — LLM tool: spec
-# (+ loaded skills, + validator feedback when fixing) -> test-vector CSV in
+# (+ loaded skills, + validator feedback when fixing, + what the knowledge
+# service found) -> test-vector CSV in
 # run_dir, via a tool-calling loop over the MATLAB MCP server.
 #
 # Unlike the other generators this one is itself a small loop: the LLM
@@ -21,8 +22,8 @@ from langchain_core.tools import BaseTool
 from langchain_mcp_adapters.tools import load_mcp_tools
 from langgraph.errors import GraphRecursionError
 
-from agents.json_utils import extract_json
-from agents.mcp_utils import run_sync
+from agents.utils.json_utils import extract_json
+from agents.utils.mcp_utils import run_sync
 from agents.test_vector_agent.orchestrator_feedback import feedback_inputs, feedback_rules, has_feedback
 from agents.test_vector_agent.state import AGENT_NAME
 from agents.test_vector_agent.test_vector_generator_agent.matlab_guard import guard_matlab_tools
@@ -34,11 +35,7 @@ from agents.test_vector_agent.test_vector_generator_agent.state import (
     new_run_state,
 )
 from observability.callback import ObservabilityCallbackHandler
-from prompts.test_vector_agent_prompt import (
-    TEST_VECTOR_AGENT_SYSTEM_PROMPT,
-    TEST_VECTOR_FIX_ADDENDUM,
-    TEST_VECTOR_SKILLS_ADDENDUM,
-)
+from prompts.library import get_prompt
 from services.llm_client import get_llm_for_loop
 from services.mcp_client import get_mcp_client
 
@@ -73,11 +70,14 @@ class TestVectorGenerator:
 
     def generate(self, spec: dict, run_dir: str, skills: dict[str, str] | None = None,
                  previous_result: dict | None = None, validation_issues: list[dict] | None = None,
-                 attempt: int = 1, attempt_history: list[dict] | None = None) -> dict:
+                 attempt: int = 1, attempt_history: list[dict] | None = None,
+                 knowledge: str | None = None) -> dict:
         """Inside `shared_matlab_session()` the attempt runs on the run's
-        shared MATLAB; otherwise it opens a session of its own."""
+        shared MATLAB; otherwise it opens a session of its own.
+        knowledge: text the knowledge service found for this write
+        (test_vector_knowledge.py); added to every request it is given for."""
         system, payload = self._prompt(spec, run_dir, skills, previous_result, validation_issues,
-                                       attempt, attempt_history)
+                                       attempt, attempt_history, knowledge)
         shared = current_session()
         if shared is None:
             return run_sync(self._generate_in_own_session(system, payload))
@@ -86,18 +86,21 @@ class TestVectorGenerator:
     @staticmethod
     def _prompt(spec: dict, run_dir: str, skills: dict[str, str] | None,
                 previous_result: dict | None, validation_issues: list[dict] | None,
-                attempt: int = 1, attempt_history: list[dict] | None = None) -> tuple[str, dict]:
-        system = TEST_VECTOR_AGENT_SYSTEM_PROMPT
+                attempt: int = 1, attempt_history: list[dict] | None = None,
+                knowledge: str | None = None) -> tuple[str, dict]:
+        system = get_prompt("test_vector/system")
         if skills:
-            system += TEST_VECTOR_SKILLS_ADDENDUM + "\n\n".join(f"### {n}\n{c}" for n, c in skills.items())
+            system += get_prompt("test_vector/skills") + "\n\n".join(f"### {n}\n{c}" for n, c in skills.items())
         payload: dict = {"spec": spec, "project_dir": run_dir}
         if has_feedback(attempt, attempt_history):             # the orchestrator called us again and says how it went
             system += feedback_rules(attempt)
             payload.update(feedback_inputs(attempt_history))
         if previous_result is not None and validation_issues:  # the validator rejected our last CSVs in this run
-            system += TEST_VECTOR_FIX_ADDENDUM
+            system += get_prompt("test_vector/fix")
             payload["previous_result"] = previous_result
             payload["validation_issues"] = validation_issues
+        if knowledge:                                          # last: what the knowledge service found for this write
+            system += get_prompt("test_vector/knowledge") + knowledge
         return system, payload
 
     async def _generate_in_own_session(self, system: str, payload: dict) -> dict:

@@ -1,0 +1,34 @@
+---
+name: testbench/fix
+description: Added when the testbench worker rewrites its testbench after the linter or the compiler found problems.
+metadata:
+  version: 1
+  used_by: agents/testbench_agent/testbench_generator.py
+template:
+  format:
+    kind: jinja2
+  parser:
+    kind: prompty
+---
+
+
+You are now FIXING an existing testbench. The user message is a JSON
+object with:
+  "spec"          - the specification (unchanged)
+  "rtl"           - the design under test (unchanged)
+  "previous_code" - the testbench you produced last time
+  "lint_issues"   - problems found in it: {"code", "detail"} entries from
+                    static checks and/or the xvhdl compiler (the DUT is
+                    compiled first, then the testbench against it)
+
+Return the complete corrected testbench (same JSON structure). Fix every
+listed issue, keep the checks that were already correct, and do not
+change the DUT's ports or behaviour expectations beyond what the spec says.
+
+If an issue is "read_wide_fixed_width", "vector_variable_width", or a
+simulation message says "Array sizes do not match, left array has L
+elements, right array has R elements": a vector of one width was written
+into a variable of another. Re-copy read_wide from the WIDE PORTS rule
+(accumulator sized by v'length, no number inside the procedure) and
+declare every v_<port>/dut_<port> variable with exactly its port's width
+from the spec. Change those lines; returning the same file is refused.

@@ -19,12 +19,15 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 
-from agents.skill_loader import SkillLoader
+from agents.utils.skill_loader import SkillLoader     # importing it also loads the repo .env into os.environ
 
 EXAMPLES_DIR = "skills/RTL_EXAMPLES"
 EXAMPLE_LABEL = "WORKED EXAMPLE "       # prefix of the name the worker sees above the file
+EXAMPLES_SWITCH = "RTL_WORKED_EXAMPLES"  # .env: off = show no worked example to any spec
+_OFF_WORDS = ("off", "false", "0", "no")
 _APPLIES_RE = re.compile(r"\A\s*applies_when:[ \t]*(.*)\n?", re.IGNORECASE)
 
 
@@ -52,6 +55,15 @@ def select_example(files: dict[str, str], spec: dict) -> dict[str, str]:
     return {EXAMPLE_LABEL + name: _APPLIES_RE.sub("", files[name], count=1).lstrip("\n")}
 
 
+def examples_off() -> bool:
+    """True when .env says RTL_WORKED_EXAMPLES=off. It is for testing how the
+    RTL worker does with the rule files and the knowledge service alone."""
+    return (os.getenv(EXAMPLES_SWITCH) or "on").strip().lower() in _OFF_WORDS
+
+
 def examples_for(spec: dict) -> dict[str, str]:
-    """The worked example to show for `spec`, read from skills/RTL_EXAMPLES; {} when none fits."""
+    """The worked example to show for `spec`, read from skills/RTL_EXAMPLES;
+    {} when none fits, and for every spec while the switch is off."""
+    if examples_off():
+        return {}
     return select_example(SkillLoader(EXAMPLES_DIR).load(), spec)

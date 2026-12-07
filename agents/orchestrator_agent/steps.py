@@ -17,6 +17,7 @@ from langgraph.types import Command
 
 from agents.orchestrator_agent.blame import apply_blame, second_opinion
 from agents.orchestrator_agent.guard import is_over_limit, retry_limit_reached
+from agents.orchestrator_agent.passed import after_step
 from agents.orchestrator_agent.state import Stage
 from agents.orchestrator_agent.tracing import log_answer, log_handover, log_state, snapshot
 
@@ -36,8 +37,12 @@ def record(runtime: ToolRuntime, stage: Stage, result: dict, part: str | None = 
     or the `part` of it), its record in `stages` (status, attempts, error and the
     attempt_history of every attempt), and the answer as the tool message the
     LLM reads. Blame on an earlier stage is added by blame.apply_blame; when
-    the blame keeps repeating, the message also carries a "second_opinion"."""
+    the blame keeps repeating, the message also carries a "second_opinion".
+    passed.after_step first applies the rules about what has passed a
+    simulation: it may add to the answer (a note for the RTL helper, the
+    passing RTL put back) and to the notebook (`written`, `passed`, `rtl`)."""
     state = runtime.state
+    result, kept = after_step(state, stage, result)
     analysis = result.get("analysis") or {}
     attempt = {"attempt": attempt_of(state, stage), "status": result.get("status"), "error": result.get("error"),
                "issues": result.get("issues") or (result.get("lint") or {}).get("issues") or analysis.get("failures"),
@@ -49,9 +54,14 @@ def record(runtime: ToolRuntime, stage: Stage, result: dict, part: str | None = 
         "attempt_history": [*attempt_history_of(state, stage), attempt]}}
     opinion = second_opinion(stages, result.get("analysis"))
     message = {**result, "second_opinion": opinion} if opinion else result
+    # a helper's warnings (e.g. "RTL NOT compiled") are kept in the run's own list, each once: the run report shows them
+    known = state.get("warnings") or []
+    new = [w for w in dict.fromkeys(result.get("warnings") or []) if isinstance(w, str) and w not in known]
     return Command(update={
         stage.produces: result if part is None else result.get(part),
         "stages": apply_blame(stages, stage, result.get("analysis")),
+        **kept,
+        **({"warnings": [*known, *new]} if new else {}),
         "messages": [ToolMessage(content=json.dumps(message, default=str), name=stage.value,
                                  tool_call_id=runtime.tool_call_id)],
     })

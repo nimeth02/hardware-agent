@@ -11,7 +11,7 @@
 #   server/static keeps working at http://127.0.0.1:8000/ .
 #
 # FEATURE CHECKLIST (everything the old HTML/JS UI does)
-#   Tabs: Agents (default), Pipeline, Observability
+#   Tabs: Agents (default), Observability
 #   [x] Agents: agent picker ("name vX") + description
 #   [x] Agents: Run / Previous runs sub-views
 #   [x] Agents: input box prefilled from the agent's template (sim_time default 10us)
@@ -39,13 +39,6 @@
 #   [x] Agents: test-vector CSV table (first 50 rows), copy CSV, download, validation issues
 #   [x] Agents: final result JSON
 #   [x] Agents: Previous runs table (for the picked agent), click to open in Run view, Refresh
-#   [x] Pipeline: requirement text + 4 example buttons
-#   [x] Pipeline: Start Pipeline -> spec analysis -> steps/timings table
-#   [x] Pipeline: suggestions list + editable spec JSON + "Approve & Generate"
-#   [x] Pipeline: generated RTL (entity, code, lint, notes)
-#   [x] Pipeline: test vectors status line (done / not generated + reasons)
-#   [x] Pipeline: testbench (status, entity, code, lint, notes + warnings)
-#   [x] Pipeline: timings with measured human-review wait
 #   [x] Observability: LLM call traces table (time, source, model, duration, status, preview)
 #   [x] Observability: Refresh, click a trace for detail (messages, output/error, usage), Close
 #
@@ -53,7 +46,7 @@
 #   + run-history picker (dropdown) in addition to the table
 #   + auto-refresh toggle (sidebar) for history and traces
 #   + download buttons: RTL, testbench, CSV, constraints, spec JSON
-#   + timings bar chart; "Follow live" button for runs still in progress
+#   + "Follow live" button for runs still in progress
 #   + connection check with a clear message when the backend is down
 
 from __future__ import annotations
@@ -234,7 +227,7 @@ def line(text: str, kind: str = "status"):
         st.write(text)
 
 
-# ───────────────────────── timings / lint / suggestions ─────────────────────────
+# ───────────────────────── lint / suggestions ─────────────────────────
 
 def render_suggestions(suggestions):
     bullet_list(suggestions, "No issues found — spec looks structurally complete.")
@@ -247,23 +240,6 @@ def render_lint(lint):
         st.caption(f"No lint issues ({via}).")
         return
     bullet_list([f"[{i.get('code')}] {i.get('detail')}" for i in issues])
-
-
-def render_timings(timings):
-    items = timings or []
-    if not items:
-        st.caption("No step timings recorded.")
-        return
-    rows, total = [], 0
-    for t in items:
-        total += t.get("duration_ms") or 0
-        s = t.get("status") or ""
-        rows.append({"step": t.get("step"), "status": "paused" if s == "interrupted" else s,
-                     "duration": fmt_ms(t.get("duration_ms")), "ms": round(t.get("duration_ms") or 0)})
-    rows.append({"step": "total", "status": "", "duration": fmt_ms(total), "ms": None})
-    df = pd.DataFrame(rows)
-    st.dataframe(df[["step", "status", "duration"]], hide_index=True, width="stretch")
-    st.bar_chart(df.iloc[:-1].set_index("step")["ms"], height=200)
 
 
 # ───────────────────────── example texts ─────────────────────────
@@ -1501,145 +1477,6 @@ def render_agents_tab():
         st.fragment(run_every=5 if auto else None)(lambda: render_history(agent["name"]))()
 
 
-# ───────────────────────── Pipeline tab ─────────────────────────
-
-def pipe_status_badge(status) -> str:
-    return badge(status)
-
-
-def render_pipeline_tab():
-    P = st.session_state.setdefault("pipe", {})
-    with st.container(border=True):
-        st.markdown("**Requirement text**")
-        cols = st.columns(len(EXAMPLE_SPECS))
-        for i, (col, (lbl, txt)) in enumerate(zip(cols, EXAMPLE_SPECS)):
-            col.button(lbl, key=f"pex_{i}", on_click=lambda t=txt: st.session_state.__setitem__("pipe_input", t))
-        st.text_area("Requirement text", key="pipe_input", height=220, label_visibility="collapsed",
-                     placeholder="Describe the hardware you need...")
-        start = st.button("Start Pipeline", key="pipe_start", type="primary")
-        if P.get("start_msg"):
-            (st.error if P.get("start_err") else st.success)(P["start_msg"])
-
-    if start:
-        text = st.session_state.get("pipe_input", "")
-        if not text.strip():
-            P.clear()
-            P.update(start_msg="Enter a requirement first.", start_err=True)
-            st.rerun()
-        P.clear()
-        try:
-            with st.spinner("Analyzing spec..."):
-                data = api("POST", "/api/pipeline/start", json_body={"requirement_text": text}, timeout=None)
-            P["thread_id"] = data.get("thread_id")
-            if data.get("status") == "awaiting_review":
-                st.session_state["pipe_spec"] = json.dumps(data["review"]["spec"], indent=2)
-                P.update(suggestions=data["review"].get("suggestions"), timings=data.get("timings"),
-                         review=True, review_shown_at=time.time(),
-                         start_msg="Spec ready — review below, then approve.", start_err=False)
-            else:
-                P.update(start_msg="Unexpected pipeline status: " + str(data.get("status")), start_err=True)
-        except ApiError as e:
-            P.update(start_msg=f"Error: {e}", start_err=True)
-        st.rerun()
-
-    if P.get("timings"):
-        with st.container(border=True):
-            st.markdown("**Steps**")
-            render_timings(P["timings"])
-
-    if P.get("review"):
-        with st.container(border=True):
-            st.markdown("**Suggestions**")
-            render_suggestions(P.get("suggestions"))
-            st.markdown("**Spec review (edit the JSON if needed, then approve)**")
-            st.text_area("Spec JSON", key="pipe_spec", height=380, label_visibility="collapsed")
-            approve = st.button("Approve & Generate", key="pipe_approve", type="primary")
-            if P.get("approve_msg"):
-                (st.error if P.get("approve_err") else st.success)(P["approve_msg"])
-        if approve:
-            P.pop("approve_msg", None)
-            try:
-                spec = json.loads(st.session_state.get("pipe_spec", ""))
-            except ValueError as err:
-                P.update(approve_msg=f"Spec JSON is invalid: {err}", approve_err=True)
-                st.rerun()
-            if not P.get("thread_id"):
-                P.update(approve_msg="No pipeline in progress — start one first.", approve_err=True)
-                st.rerun()
-            try:
-                with st.spinner("Generating RTL, test vectors and testbench..."):
-                    data = api("POST", f"/api/pipeline/{P['thread_id']}/resume", json_body={"spec": spec}, timeout=None)
-                if data.get("status") == "done":
-                    timings = list(data.get("timings") or [])
-                    if P.get("review_shown_at"):  # measured human wait (time between review shown and Approve)
-                        at = len(timings)
-                        for i in range(len(timings) - 1, -1, -1):
-                            if timings[i].get("status") == "interrupted":
-                                at = i + 1
-                                break
-                        timings.insert(at, {"step": "human_review (wait)", "status": "human",
-                                            "duration_ms": (time.time() - P["review_shown_at"]) * 1000})
-                    P.update(timings=timings, rtl=data.get("rtl") or {}, lint=data.get("lint"),
-                             tv=data.get("test_vectors") or {}, tb=data.get("testbench") or {}, done=True,
-                             approve_msg="RTL, test vectors and testbench generated.", approve_err=False)
-                else:
-                    P.update(approve_msg="Unexpected pipeline status: " + str(data.get("status")), approve_err=True)
-            except ApiError as e:
-                P.update(approve_msg=f"Error: {e}", approve_err=True)
-            st.rerun()
-
-    if P.get("done"):
-        rtl = P.get("rtl") or {}
-        with st.container(border=True):
-            st.markdown("**Generated RTL**")
-            ent = rtl.get("entity_name") or "?"
-            st.caption(f"Entity: {ent}")
-            code_block("RTL code", rtl.get("code") or "(no code returned)", "vhdl",
-                       filename=f"{ent if ent != '?' else 'rtl'}.vhd")
-            st.markdown("**Lint** (a spell-checker for code)")
-            render_lint(P.get("lint"))
-            st.markdown("**Notes**")
-            bullet_list(rtl.get("notes"))
-
-        tv = P.get("tv") or {}
-        st_ = tv.get("status") or "FAILED"
-        v = tv.get("validation") or {}
-        with st.container(border=True):
-            st.markdown("**Test vectors**")
-            st.markdown(f"Status: {pipe_status_badge(st_)}")
-            csv_path = (tv.get("result") or {}).get("csv_file") or ""
-            if st_ == "COMPLETE":
-                st.caption(f"{v.get('num_vectors', '?')} rows, columns: {', '.join(v.get('columns') or []) or '?'}"
-                           + (f" ({re.split(r'[\\\\/]', csv_path)[-1]})" if csv_path else ""))
-                if csv_path:  # enhancement: preview + download of the CSV
-                    f = load_run_file(csv_path)
-                    if f and not f.get("error"):
-                        rows = list(csv.reader(io.StringIO(f.get("content") or "")))
-                        if rows:
-                            st.dataframe(pd.DataFrame([r + [""] * (len(rows[0]) - len(r)) for r in rows[1:51]],
-                                                      columns=rows[0]), hide_index=True, width="stretch")
-                            st.download_button("Download CSV", f.get("content") or "", file_name="test_vectors.csv",
-                                               mime="text/csv", key="pipe_csv")
-            else:
-                reasons = [x for x in [tv.get("error"), *(tv.get("warnings") or []), *(v.get("issues") or [])] if x]
-                st.caption("Not generated — the testbench will use hand-written checks instead."
-                           + (" " + " | ".join(json.dumps(x) if not isinstance(x, str) else x for x in reasons) if reasons else ""))
-
-        tbr = P.get("tb") or {}
-        tb = tbr.get("testbench") or {}
-        tb_st = tbr.get("status") or "FAILED"
-        with st.container(border=True):
-            st.markdown("**Testbench** (the test program that checks the RTL)")
-            st.markdown(f"Status: {pipe_status_badge(tb_st)} — Entity: {tb.get('entity_name') or '?'}"
-                        + (f" — Error: {tbr['error']}" if tbr.get("error") else ""))
-            ent = tb.get("entity_name") or "testbench"
-            code_block("Testbench code", tb.get("code") or "(no code returned)", "vhdl", filename=f"{ent}.vhd")
-            st.markdown("**Lint**")
-            render_lint(tbr.get("lint"))
-            st.markdown("**Notes**")
-            bullet_list([*(tb.get("notes") or []), *(tbr.get("warnings") or [])])
-
-
 # ───────────────────────── Observability tab ─────────────────────────
 
 def render_traces():
@@ -1706,10 +1543,8 @@ def main():
             st.rerun()
         st.stop()
 
-    tab_agents, tab_pipeline, tab_obs = st.tabs(["Agents", "Pipeline", "Observability"])
+    tab_agents, tab_obs = st.tabs(["Agents", "Observability"])
     # The Agents tab can block while it follows a live run, so fill the others first.
-    with tab_pipeline:
-        render_pipeline_tab()
     with tab_obs:
         render_observability_tab()
     with tab_agents:

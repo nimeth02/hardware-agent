@@ -12,16 +12,18 @@ import json
 import re
 import tempfile
 
-from agents.lint_utils import compiler_errors
-from agents.mcp_utils import mcp_run_xelab, mcp_run_xvhdl, mcp_write_files
+from agents.utils.lint_utils import compiler_errors
+from agents.utils.mcp_utils import mcp_run_xelab, mcp_run_xvhdl, mcp_write_files
 from agents.rtl_agent.copy_guard import copied_answer
 from agents.rtl_agent.lint.rtl_equation_check import equation_issues, loop_gain_issues, polynomial_issues
 from agents.rtl_agent.lint.rtl_fixed_point import fixed_point_issues
+from agents.rtl_agent.lint.rtl_angle_part import angle_part_issues
+from agents.rtl_agent.lint.rtl_frame_part import frame_part_issues
 from agents.rtl_agent.lint.rtl_smoke_check import smoke_issues
 from agents.rtl_agent.lint.rtl_widths import (
     additive_terms, assignments, expr_width, int_value, scoped_widths, source_line, split_top, strip_comments,
 )
-from agents.vhdl_version import VHDL_93, resolve_vhdl_version, xvhdl_std
+from agents.utils.vhdl_version import VHDL_93, resolve_vhdl_version, xvhdl_std
 
 _ENTITY_RE = re.compile(r"\bentity\s+(\w+)\s+is", re.IGNORECASE)
 
@@ -416,6 +418,20 @@ def _literal_width_issues(code: str) -> list[dict]:
         typ = scopes.at(n).types.get(target.lower()) if target else None
         into = (f"`{target}`" + (f" (`{typ}`)" if typ else "")) if target else "the register this value goes into"
         scale_bits = width - 2 if signed else width - 1
+        # The real value written in the line's comment (`-- atan(0.5) = 0.4636476090`:
+        # the last decimal number). With it the fix IS a new number: the same
+        # value on a scale that fits.
+        raw_line = (code.splitlines()[n - 1:n] or [""])[0]
+        reals = re.findall(r"-?\d+\.\d+", raw_line.partition("--")[2])
+        if reals:
+            real = float(reals[-1])
+            rescaled = round(real * (1 << scale_bits))
+            fits = lo <= rescaled <= hi
+            ending = (f"The comment gives the real value {reals[-1]}: re-compute this number on the smaller scale, "
+                      f"round({reals[-1]} * 2**{scale_bits})" + (f" = {rescaled}" if fits else "")
+                      + ", and re-compute every other constant it is added to or compared with on that same scale.")
+        else:
+            ending = "Do not just change the number."
         issues.append({"code": "literal_width",
                        "detail": f"line {n}: `{call}`: {value} does not fit in {width} {kind} bits (range {lo}..{hi}). "
                                  f"numeric_std keeps only the low {width} bits, so the value silently becomes {wrapped} "
@@ -423,7 +439,7 @@ def _literal_width_issues(code: str) -> list[dict]:
                                  f"bits. Either widen {into} and every value it is added to or compared with, to "
                                  f"`{kind}({need - 1} downto 0)`, or keep {width} bits and put the whole loop on a "
                                  f"smaller scale (e.g. 1.0 = 2**{scale_bits} = {1 << scale_bits}) so that this number and "
-                                 f"every value it meets fit. Do not just change the number. >> {source_line(code, n)}"})
+                                 f"every value it meets fit. {ending} >> {source_line(code, n)}"})
 
     for c in _CONDITION_RE.finditer(stripped):
         for cm in _COMPARE_LITERAL_RE.finditer(c.group(1)):
@@ -2573,6 +2589,8 @@ def lint_rtl(spec: dict, rtl: dict) -> dict:
         issues += polynomial_issues(_spec_lines(spec), rtl["code"])
         issues += loop_gain_issues(_spec_lines(spec), rtl["code"])
         issues += _packed_field_order_issues(spec, rtl["code"])
+        issues += frame_part_issues(spec, rtl["code"])
+        issues += angle_part_issues(spec, rtl["code"])
         try:
             compiler, compile_issues = _compile(rtl["code"], spec.get("entity_name") or rtl.get("entity_name"),
                                                 version)

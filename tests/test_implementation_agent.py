@@ -255,5 +255,105 @@ def test_resolve_project_dir_and_restricted_actions():
     assert nodes == {"decide", "load_project", "write_scripts", "run_implementation", "analyze_result", "finalize_implementation"}
 
 
+# ── the slow steps by name (run 7f20d7b7, 2026-12-03) ─────────────────────
+# The layout step failed with WNS -9.118 ns. The note to the RTL worker said
+# "likely involving the correlation, accumulation, or atan2/CFO calculation
+# logic"; the report named the path (acc_i -> ang_x). The worker rewrote the
+# correlation sums, which were 1.8 ns over, and broke them.
+
+SLOW_PATHS_RPT = """# slack_ns | start_pin | end_pin | logic_levels | data_path_delay_ns | requirement_ns
+-9.118 | acc_i_reg/CLK | ang_x_reg[10]/D | 24 | 18.953 | 10.000
+-9.017 | acc_i_reg/CLK | ang_y_reg[3]/D | 24 | 18.726 | 10.000
+-8.486 | acc_i_reg/CLK | ang_x_reg[40]/D | 23 | 18.200 | 10.000
+-6.834 | ang_z_reg[4]/C | cfo_r_reg[15]_lopt_replica/D | 34 | 16.685 | 10.000
+-6.833 | ang_z_reg[4]/C | cfo_r_reg[15]/D | 34 | 16.684 | 10.000
+-3.264 | in_cnt_reg[2]/C | acc_i_reg/A[3] | 5 | 11.774 | 10.000
+-0.009 | FSM_onehot_phase_reg[1]/C | ang_y_reg[0]/D | 3 | 9.800 | 10.000
+"""
+
+
+def test_the_layout_script_asks_vivado_for_every_slow_step():
+    from agents.implementation_agent.script_writer import SLOW_PATHS_REPORT
+    tcl = make_tcl("counter4", ["src/a.vhd"], "constraints/c.xdc", "xc7z020clg400-1")
+    assert "get_timing_paths -setup -max_paths 2000 -nworst 1 -slack_lesser_than 0" in tcl
+    assert f"open {SLOW_PATHS_REPORT} w" in tcl and SLOW_PATHS_REPORT.endswith(".rpt")      # read back with the other reports
+    assert tcl.index("report_timing_summary") < tcl.index("get_timing_paths") < tcl.index("write_checkpoint")
+    assert "if {[catch {" in tcl                                       # this extra report can never fail the run
+    assert "delete" not in tcl and "exec" not in tcl                   # the MCP server rejects deletion patterns
+
+
+def test_a_vivado_pin_is_turned_back_into_the_rtl_signal_name():
+    from agents.implementation_agent.implementation_runner import register_of
+    assert register_of("acc_i_reg/CLK") == "acc_i" and register_of("ang_x_reg[10]/D") == "ang_x"
+    assert register_of("cfo_r_reg[15]_lopt_replica/D") == "cfo_r"       # a copy Vivado made itself
+    assert register_of("sc_prod_reg__0/A[12]") == "sc_prod"            # a numbered piece of one register
+    assert register_of("FSM_onehot_phase_reg[2]/C") == "phase"
+    assert register_of("mem_i_reg[9][3]/D") == "mem_i" and register_of("u1/sum_reg[3]/D") == "u1/sum"
+    assert register_of("s_axis_tdata[3]") == "s_axis_tdata"            # a port has no pin part
+
+
+def test_the_slow_steps_are_read_from_the_report_grouped_by_register():
+    from agents.implementation_agent.implementation_runner import parse_slow_paths
+    m = parse_slow_paths(SLOW_PATHS_RPT)
+    assert m["clock_period_ns"] == 10.0 and m["slow_steps_total"] == 5
+    assert [(s["from"], s["to"]) for s in m["slow_steps"]] == [
+        ("acc_i", "ang_x"), ("acc_i", "ang_y"), ("ang_z", "cfo_r"), ("in_cnt", "acc_i"), ("phase", "ang_y")]
+    assert m["slow_steps"][0] == {"from": "acc_i", "to": "ang_x", "delay_ns": 18.953, "over_by_ns": 9.118,
+                                  "logic_levels": 24, "bits": 2}           # the slowest bit's numbers, both bits counted
+    assert m["slow_steps"][2]["bits"] == 2                                 # the replica is the same register
+    assert parse_slow_paths(SLOW_PATHS_RPT.splitlines()[0]) == {}          # timing met: header line only
+    assert parse_slow_paths("garbage | x\n") == {}
+    all_metrics = metrics_from_reports({"timing_summary.rpt": TIMING_RPT, "slow_paths.rpt": SLOW_PATHS_RPT})
+    assert all_metrics["slow_steps"][0]["to"] == "ang_x" and "slow_paths.rpt" in all_metrics["reports"]
+    many = "".join(f"-1.{n:03d} | a{n}_reg/C | b{n}_reg/D | 3 | 11.0 | 10.000\n" for n in range(20))
+    cut = parse_slow_paths(many)
+    assert len(cut["slow_steps"]) == 8 and cut["slow_steps_total"] == 20   # the note stays short; the rest are counted
+
+
+def test_the_timing_note_names_each_slow_step_and_how_far_to_spread_it():
+    from agents.implementation_agent.implementation_runner import parse_slow_paths
+    from agents.implementation_agent.timing_rule import ticks_needed, timing_rule
+    rule = timing_rule({"wns_ns": -9.118, **parse_slow_paths(SLOW_PATHS_RPT)})
+    assert rule.startswith("TIMING, read from Vivado's own report by code (not a guess). The clock period is 10.000 ns")
+    assert "1. from register `acc_i` to register `ang_x`: 18.953 ns in one clock tick (24 logic levels), 9.118 ns too long, 2 bits fail. Spread it over at least 3 ticks." in rule
+    assert "4. from register `in_cnt` to register `acc_i`: 11.774 ns" in rule and "at least 2 ticks" in rule
+    # a near miss next to big ones is named, but the worker is not sent to restructure it (0.009 ns over, 3 logic levels)
+    near_miss = next(line for line in rule.splitlines() if "`phase` to register `ang_y`" in line)
+    assert "0.009 ns too long" in near_miss and "Only just too long" in near_miss and "Spread it over" not in near_miss
+    alone = timing_rule({"wns_ns": -0.4, "clock_period_ns": 10.0, "slow_steps": [
+        {"from": "a", "to": "b", "delay_ns": 10.2, "over_by_ns": 0.4, "logic_levels": 9, "bits": 1}]})
+    assert "Spread it over at least 2 ticks" in alone and "1 bit fail." in alone      # the only slow step still has to be fixed
+    assert "Change NOTHING else" in rule and "copy unchanged" in rule
+    assert (ticks_needed(18.953, 10.0), ticks_needed(11.774, 10.0), ticks_needed(9.8, 10.0)) == (3, 2, 2)
+    # nothing to say: timing met, or a failed run whose report names no step
+    assert timing_rule({"wns_ns": 1.2, **parse_slow_paths(SLOW_PATHS_RPT)}) is None
+    assert timing_rule(METRICS_SLOW) is None and timing_rule(None) is None
+
+
+def test_the_analyst_adds_the_code_made_timing_note_to_a_failed_analysis():
+    from agents.implementation_agent.implementation_analyst import with_timing_rule
+    from agents.implementation_agent.implementation_runner import parse_slow_paths
+
+    class Reply:
+        content = '{"verdict": "fail", "likely_cause": "rtl", "failures": ["WNS -9.118"], "summary": "likely the correlation", "suggested_fix": "pipeline"}'
+
+    class GuessingLLM:
+        def invoke(self, messages, config=None):
+            self.payload = messages[1].content
+            return Reply()
+
+    llm = GuessingLLM()
+    metrics = {**METRICS_SLOW, "wns_ns": -9.118, **parse_slow_paths(SLOW_PATHS_RPT)}
+    analysis = ImplementationAnalyst(llm=llm).analyze(PROJECT, SCRIPTS, BATCH_OK, metrics)
+    assert '"slow_steps"' in llm.payload and '"ang_x"' in llm.payload      # the analyst is shown the steps too
+    assert analysis["summary"] == "likely the correlation"                 # its own words are kept
+    assert analysis["fixed_rule"].startswith("TIMING") and "`acc_i` to register `ang_x`" in analysis["fixed_rule"]
+    # the person reading the run report sees every slow step too, after the analyst's own lines
+    assert analysis["failures"][0] == "WNS -9.118" and len(analysis["failures"]) == 6
+    assert analysis["failures"][1] == "Slow step: acc_i -> ang_x: 18.953 ns in one clock tick (limit 10.000 ns), 9.118 ns too long"
+    assert "fixed_rule" not in with_timing_rule(dict(PASS), metrics)       # a pass carries no note
+    assert "fixed_rule" not in with_timing_rule(dict(FAIL), METRICS_SLOW)  # no step named in the report: nothing invented
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

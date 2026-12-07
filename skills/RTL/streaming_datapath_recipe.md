@@ -182,6 +182,28 @@ If a row needs more than 40 lines, move its arithmetic into a function
   bit a non-strobe row would stall the whole pipeline while m_tready is
   low, and a sink that waits for tvalid before raising tready would never
   see a beat.
+- WHAT s_axis_tready MEANS (instruction of the FPGA engineer, 2026-11-30):
+  s_axis_tready tells the source whether the block can take a new input
+  NOW. While the block is busy processing the inputs it already holds and
+  cannot accept a new one, s_axis_tready is '0' and no input is accepted.
+  Whenever the block is able to accept a new input, s_axis_tready is '1',
+  and an input is accepted on every clock where s_axis_tvalid = '1' and
+  s_axis_tready = '1'. Never tie s_axis_tready to '1' in a block that can
+  be busy, and never hold it '0' while the block is able to accept.
+  - Busy because the output side is blocked: that is `advance` above,
+    `s_tready_i <= advance;`.
+  - Busy for the block's OWN reasons (one input takes several clocks: an
+    iterative divider, a serial multiplier, a state machine that is not in
+    its idle state): add a `busy` flag that is '1' from the clock an input
+    is accepted until the block can take the next one, and
+        s_tready_i <= advance and not busy;
+    Load the first stage and set its valid bit only on an accepted input
+    (`s_axis_tvalid = '1' and s_tready_i = '1'`), never on s_axis_tvalid
+    alone: an input offered while busy must stay with the source, not be
+    dropped or overwrite the one being processed.
+  - A block that is never busy (one input per clock, no downstream ready
+    port) has s_axis_tready = '1' on every clock; that follows from the
+    rule, it is not an exception to it.
 - NO DOWNSTREAM READY PORT (the spec says "No m_axis_tready port exists" /
   "downstream is always ready"): the pipeline must never wait, so it moves
   on EVERY clock:
@@ -378,6 +400,12 @@ target with exactly that width.
   same fraction. One shift at the very end is wrong when a plain value was
   added in between: `y = shift_right((shift_right(v2*mu, MU_F) + v1) * mu,
   MU_F) + v0` (linter: `fraction_bits_misaligned`, `product_added_unscaled`).
+  A constant that holds a fraction is round(real value * 2**F), written
+  with the real value in a comment, and it must fit the width it is given:
+  with W signed bits the largest number is 2**(W-1)-1. If it does not fit,
+  the scale F is too large for W: lower F (or widen W) and work every
+  constant on that scale out again (0.75 at 1.0 = 2**18 is 196608;
+  linter: `literal_width`).
 - Weighted sums from the spec (`v1 = -0.5*x[m+2] + 1.5*x[m+1] - 0.5*x[m]
   - 0.5*x[m-1]`): one term per sample, each with the spec's own sign and
   weight. 0.5*x is `shift_right(x, 1)`, 1.5*x is `x + shift_right(x, 1)`.

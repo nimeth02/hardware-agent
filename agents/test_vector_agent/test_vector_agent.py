@@ -4,6 +4,9 @@
 #
 #   START -> decide -+- load_skills -----------------------------------+
 #                    +- generate_vectors -> validate_vectors -----------+-> decide ...
+#                    |    (every write, the first one and every fix, first
+#                    |     hands the state to the knowledge service; what it
+#                    |     finds is kept in the state and sent to the generator)
 #                    +- validate_vectors ---------------------------------+
 #                    +- finalize_vectors -> END (COMPLETE)
 #                    +- limit / fixes not converging -> END (NEEDS_REVIEW | FAILED)
@@ -26,7 +29,9 @@ from agents.test_vector_agent.state import (
 )
 from agents.test_vector_agent.test_vector_generator_agent.matlab_session import shared_matlab_session
 from agents.test_vector_agent.test_vector_guard import guard
+from agents.test_vector_agent.test_vector_knowledge import knowledge_text
 from agents.test_vector_agent.tools import TestVectorAgentTools
+from observability.agent_run import EventType, emit_event
 from services.config import REPO_ROOT
 
 RUNS_DIR = REPO_ROOT / "runs" / "test_vectors"
@@ -82,15 +87,38 @@ class TestVectorAgent:
                     "warnings": [*state.get("warnings", []), f"skills not loaded: {e}"]}
         return {"skills": skills, "skills_loaded": True}
 
+    def _look_up(self, state: TestVectorAgentState) -> tuple[dict | None, list[str]]:
+        """Before every generate_vectors (the first one and every fix): hand
+        the state to the knowledge service, as the RTL and testbench agents
+        do. Returns (the look-up record, the run's warnings). The service
+        helps a write but its absence must not stop the run. Every look-up is
+        recorded as a run event, so the UI can show what came from the
+        knowledge service; `round` is the planner's iteration that chose this write."""
+        warnings = state.get("warnings", [])
+        try:
+            looked_up = self.tools.knowledge(state)
+        except Exception as e:
+            looked_up = {"question": None, "found": [], "seconds": None, "error": str(e)}
+        if not looked_up:
+            return None, warnings
+        emit_event(EventType.KNOWLEDGE, "error" if looked_up.get("error") else "ok",
+                   {"stage": Action.GENERATE_VECTORS.value, "round": state.get("iteration", 0), **looked_up})
+        if looked_up.get("error"):
+            note = f"knowledge service not used: {looked_up['error']}"
+            warnings = warnings if note in warnings else [*warnings, note]
+        return looked_up, warnings
+
     def generate_node(self, state: TestVectorAgentState) -> dict:
         issues = (state.get("validation") or {}).get("issues") or []
+        looked_up, warnings = self._look_up(state)
         try:
             result = self.tools.generator.generate(
                 state["spec"], state["run_dir"], state.get("skills"), state.get("result"), issues,
-                attempt=state.get("attempt", 1), attempt_history=state.get("attempt_history"))
+                attempt=state.get("attempt", 1), attempt_history=state.get("attempt_history"),
+                knowledge=knowledge_text((looked_up or {}).get("found")))
         except Exception as e:  # LLM/MCP/transport failure: end the run, don't crash the caller
             return {"status": TestVectorStatus.FAILED.value, "error": f"test vector generation failed: {e}"}
-        return {"result": result, "validation": None, "error": None}
+        return {"result": result, "validation": None, "error": None, "warnings": warnings, "knowledge": looked_up}
 
     def validate_node(self, state: TestVectorAgentState) -> dict:
         try:

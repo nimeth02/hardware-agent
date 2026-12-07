@@ -167,3 +167,16 @@ def test_crash_hint_falls_back_to_unsizable_multiplies_in_the_functions_the_proc
     assert "likely here" not in smoke._crash_excerpt(out.replace("p_s7", "p_x"), two)
     exact = smoke._crash_excerpt(out, FARROW_UNSIZED_MU)
     assert "30-bit target given a 31-bit value; matching assignment(s): line 22: `p1 := v2 * mu;`" in exact
+
+
+def test_a_valid_flag_that_never_rises_says_whether_any_input_was_accepted():
+    """viterbi_decoder 2026-12-01: reset selected an idle phase nothing left, the
+    ready flag was never '1'; the valid_pipe advice alone named nothing that design has."""
+    stuck = smoke.stream_issues("SMOKE_STATS m_axis_tdata beats=0 zero_beats=0 valid_cycles=0 unstable=0 in_beats=0")[0]
+    assert stuck["code"] == "smoke_output_never_valid" and "accepted NO input" in stuck["detail"]
+    assert "the phase that reset selects must either take inputs" in stuck["detail"]
+    fed = smoke.stream_issues("SMOKE_STATS m_axis_tdata beats=0 zero_beats=0 valid_cycles=0 unstable=0 in_beats=212")[0]
+    assert "accepted 212 input beats" in fed["detail"] and "the phase that sends is never reached" in fed["detail"]
+    assert "accepted NO input" not in fed["detail"]
+    for issue in (stuck, fed):                                # the pipeline advice is still there
+        assert "valid_pipe(0) <= s_axis_tvalid runs under advance = '1'" in issue["detail"]

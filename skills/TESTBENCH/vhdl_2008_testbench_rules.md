@@ -281,9 +281,15 @@ s_axis_tready port.
   tready is '0' is then consumed unseen, and a correct RTL with 7 or 8
   cycles of latency reports "missing output beats".
 - After the last inputs row, keep clocking with s_axis_tvalid = '0' and
-  m_axis_tready = '1' (only if that port exists) for 16 more cycles so the
-  pipeline drains; then any expected beat not yet seen is an error
-  ("missing output beats: expected N got K" — one line, not one per beat).
+  m_axis_tready = '1' (only if that port exists) UNTIL EVERY EXPECTED BEAT
+  HAS COME (`while k_exp < n_exp and drain_count < DRAIN_LIMIT loop`, with
+  `constant DRAIN_LIMIT : integer := 1000;`), then 16 more edges so a beat
+  the vectors do not expect is still seen; then any expected beat not yet
+  seen is an error ("missing output beats: expected N got K" — one line, not
+  one per beat). Never a fixed 16 or 32 edges alone: a design that works on
+  a whole frame sends its last answer many ticks after its last input
+  (Viterbi decoder 2026-12-01: "expected 96 got 80" with a correct RTL; CFO
+  estimator 2026-12-02: the 4th answer came 27 ticks after the last input).
 - The report cap applies here too: print the first 20 mismatching beats,
   count them all, print the total before the marker.
 - While m_axis_tready = '0' and m_axis_tvalid = '1', m_axis_tdata must not
@@ -373,6 +379,9 @@ compares the beat consumed at that edge with the next expected beat. Every
 edge of the run (the hold loop and the drain included) goes through
 next_edge, so no beat is missed. Checked on 2026-11-03: with the
 m_axis_tready changes below it prints SIMULATION PASSED on llr_demap16.
+Checked again on 2026-12-02 after the drain became "wait for every expected
+beat": this file, unchanged, prints SIMULATION PASSED for a design that
+answers 40 ticks after each input.
 
     library ieee;
     use ieee.std_logic_1164.all;
@@ -429,6 +438,8 @@ m_axis_tready changes below it prints SIMULATION PASSED on llr_demap16.
         variable dut_m_axis_tdata : std_logic_vector(23 downto 0);
         variable dut_m_axis_tuser : std_logic_vector(7 downto 0);
         variable hold_count : integer := 0;
+        constant DRAIN_LIMIT : integer := 1000;            -- longest wait for the last expected beat
+        variable drain_count : integer := 0;
         variable errors     : integer := 0;
 
         procedure commas_to_blanks(l : inout line) is
@@ -549,8 +560,16 @@ m_axis_tready changes below it prints SIMULATION PASSED on llr_demap16.
           end loop;
           file_close(in_file);
 
-          -- drain: 16 more edges with no input beat, then count what never came
+          -- drain: no more input beats. Clock on until every expected beat has
+          -- come (a design that works on a whole frame answers many ticks after
+          -- its last input), at most DRAIN_LIMIT edges; then 16 more edges so a
+          -- beat the vectors do not expect is still seen; then count what never came
           s_axis_tvalid <= '0';
+          drain_count := 0;
+          while k_exp < n_exp and drain_count < DRAIN_LIMIT loop
+            next_edge;
+            drain_count := drain_count + 1;
+          end loop;
           for i in 1 to 16 loop
             next_edge;
           end loop;

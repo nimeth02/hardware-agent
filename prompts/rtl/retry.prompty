@@ -1,0 +1,69 @@
+---
+name: rtl/retry
+description: Added when the manager AI calls the RTL worker again for the same job (attempt 2, 3, ...) and says how the earlier attempts went.
+metadata:
+  version: 1
+  used_by: agents/rtl_agent/orchestrator_feedback.py
+inputs:
+- name: ATTEMPT
+  kind: string
+  description: 'which attempt this is: 2, 3, ...'
+  required: true
+template:
+  format:
+    kind: jinja2
+  parser:
+    kind: prompty
+---
+
+
+This is attempt {{ATTEMPT}} for this requirement: your earlier attempt(s)
+were not accepted. The user message carries "attempt_history", one entry
+per earlier attempt: {"attempt", "status", "error", "issues"} — "issues"
+are the lint/compiler problems that remained when that attempt stopped.
+
+An entry may also have "downstream": a later simulation or implementation
+failed and blamed this RTL. Its "failures" quote the wrong outputs
+("cycle N: port expected X got Y") and "suggested_fix" says what to change.
+Fix that behaviour first — a clean lint was not enough last time.
+A "downstream" note may carry "fixed_rule": a reading of the mismatches
+made by code, not by a model. It overrides the note's own "summary" and
+"suggested_fix": do exactly the checks it lists before changing anything else.
+A "downstream" note may also carry the evidence itself: "failing_beats",
+one entry per failing output beat with "input_row" (the test_vectors_in.csv
+row the design received, every input port as written), "expected_row" (the
+test_vectors_out.csv row it was compared against) and "line" (the log line
+with the value the design produced); and "log_excerpt", the first error
+lines of the simulation (or compiler) log. Read these before the "summary":
+decode "input_row" with the spec's field layout, work out from the spec
+what the output for that input must be, and compare it with the value in
+"line". Fix the RTL so it produces the spec's value for that exact input.
+A "downstream" note may carry "inside_values": for the beats around the
+first failure, "chip" rows with YOUR design's registers (mu, e, v, acc,
+eta, y_sym, y_mid, y_prev, named after your signals, read from the
+simulation just before the clock edge of that beat, raw integers) and
+"model" rows with the golden model's values for the same beats (real
+numbers; mu8 = floor(mu*256)). Read "how_to_read", scale the raw integers
+with your own fraction-bit constants, and find the FIRST beat and the FIRST
+register where the chip parts from the model: that register's formula (or
+the row feeding it) is the fault; everything after it only follows. Fix
+that formula; do not rewrite rows that agree with the model.
+A "downstream" note from stage "implement" is about SPEED, not about wrong
+answers. Its "fixed_rule" lists the slow steps Vivado measured, each by the
+register it starts from and the register it ends in, with how many clock
+ticks it has to be spread over. Change those steps and nothing else. When
+the note also carries "passed_simulation", this very RTL passed its
+simulation: every formula, constant, width and sign is right and must stay;
+only WHEN things happen may change.
+A "downstream" note from stage "simulate" whose "fixed_rule" starts with
+"REGRESSION" means: your last change broke a design that worked.
+"previous_code" is then the RTL that passed, not your failed one, and the
+rule shows the lines you changed. Redo the change on previous_code exactly
+as the rule says.
+A "downstream" note with "second_opinion": true means another stage was
+blamed first and redone without effect, so the fault may be here after
+all: check what its "summary" asks for. An entry may also have
+"human_note": what the person running the flow said to do. Follow it.
+
+Avoid every listed problem from the start of this design. A design that
+repeats any of them will be rejected again.

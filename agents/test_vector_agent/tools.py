@@ -5,6 +5,8 @@
 #   decider       test_vector_decider.TestVectorDecider         (LLM, picks the next action)
 #   skill_loader  test_vector_skill_loader.TestVectorSkillLoader (file-server MCP, read-only)
 #   validator     test_vector_validator.validate_test_vectors   (deterministic)
+#   knowledge     test_vector_knowledge.knowledge_for           (knowledge service, read-only:
+#                                                                asked before every generate_vectors)
 #
 # Nothing here can write HDL, run simulation/Vivado, or touch files outside
 # the run directory.
@@ -19,7 +21,10 @@ from agents.test_vector_agent.test_vector_generator_agent.test_vector_generator 
 from agents.test_vector_agent.test_vector_skill_loader import TestVectorSkillLoader
 from agents.test_vector_agent.lint.test_vector_validator import validate_test_vectors
 
+from agents.test_vector_agent.test_vector_knowledge import knowledge_for
+
 Validator = Callable[[dict, str, dict], dict]   # (spec, run_dir, result) -> {csv, num_vectors, columns, issues}
+Knowledge = Callable[[dict], dict | None]       # the agent's state -> one look-up record, see test_vector_knowledge.py
 
 
 @dataclass
@@ -28,3 +33,4 @@ class TestVectorAgentTools:
     decider: TestVectorDecider = field(default_factory=TestVectorDecider)
     skill_loader: TestVectorSkillLoader = field(default_factory=TestVectorSkillLoader)
     validator: Validator = validate_test_vectors
+    knowledge: Knowledge = knowledge_for

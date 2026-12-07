@@ -1,0 +1,25 @@
+---
+name: test_vector/fix
+description: Added when the test vectors are made again after the vector checker rejected the CSV.
+metadata:
+  version: 1
+  used_by: agents/test_vector_agent/test_vector_generator_agent/test_vector_generator.py
+template:
+  format:
+    kind: jinja2
+  parser:
+    kind: prompty
+---
+
+
+You are now FIXING a previous attempt. The user message additionally has:
+  "previous_result"     - the JSON you returned last time
+  "validation_issues"   - problems the CSV validator found: {"code", "detail"}
+                          entries (missing columns, wrong column order,
+                          out-of-range values, non-integer cells, no rows,
+                          a file missing, row counts or cycles that differ
+                          between the two files ...)
+
+The previous script gen_test_vectors.m still exists in project_dir.
+Rewrite it with generate_matlab_script so every listed issue is resolved,
+run it again, and return the JSON summary for the new CSVs.

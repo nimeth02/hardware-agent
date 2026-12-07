@@ -56,6 +56,7 @@ class TestVectorAgentState(TypedDict, total=False):
     result: dict | None           # generator's JSON summary {script, input_csv, output_csv, input_columns,
                                   # output_columns, num_vectors, scenarios, notes}
     validation: dict | None       # validator result for the CSV: {csv, num_vectors, columns, issues}; None until validated
+    knowledge: dict | None        # what the knowledge service found for the latest write (record: test_vector_knowledge.py)
 
     # --- stall detection (guardrail) ---
     validation_signature: str | None   # fingerprint of the issues after the last validation
@@ -82,6 +83,7 @@ def initial_state(spec: dict, run_dir: str, requirement_id: str | None = None, a
         "skills_loaded": False,
         "result": None,
         "validation": None,
+        "knowledge": None,
         "validation_signature": None,
         "stall_count": 0,
         "status": TestVectorStatus.RUNNING.value,

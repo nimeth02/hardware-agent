@@ -13,13 +13,13 @@ from __future__ import annotations
 import re
 import tempfile
 
-from agents.mcp_utils import mcp_run_xvhdl, mcp_write_files
+from agents.utils.mcp_utils import mcp_run_xvhdl, mcp_write_files
 from agents.rtl_agent.lint.rtl_widths import (
     assignments, expr_width, scoped_widths, source_line, split_top, strip_comments,
 )
 from agents.simulation_agent.simulation_runner import design_std, simulate
 from agents.test_vector_agent.lint.test_vector_validator import spec_output_rate
-from agents.vhdl_version import resolve_vhdl_version
+from agents.utils.vhdl_version import resolve_vhdl_version
 
 SMOKE_TB = "smoke_tb"
 SMOKE_CYCLES = 400
@@ -223,9 +223,30 @@ def stream_issues(output: str, spec: dict | None = None) -> list[dict]:
                                      f"value only under the valid bit of the row above it. Never `advance <= "
                                      f"s_axis_tvalid;`."})
         if valid_cycles == 0:
+            # What the run measured says WHERE the design is stuck (viterbi_decoder
+            # 2026-12-01: reset selected S_IDLE, the input ready flag was '1' only
+            # in S_RECV and nothing left S_IDLE; the valid_pipe advice below named
+            # signals that design does not have and 7 fix rounds changed nothing).
+            if in_beats == "0":
+                where = (f" The design also accepted NO input: its input ready flag was never '1' on a clock "
+                         f"where the input valid flag was '1'. It is stuck where reset leaves it. Follow the code "
+                         f"from reset: with the values the reset branch gives every state, counter and flag, "
+                         f"which line makes the input ready flag '1'? In a design with phases (a `state` signal) "
+                         f"the phase that reset selects must either take inputs (ready is '1' in that phase) or "
+                         f"move to the next phase without waiting for one: a phase that waits for an input while "
+                         f"ready is '0' in it is never left. In a pipeline:")
+            elif in_beats:
+                where = (f" The design accepted {in_beats} input beats, so inputs go in and no result comes "
+                         f"out. In a design with phases (a `state` signal) the phase that sends is never "
+                         f"reached: check that the count which ends the receiving phase is really reached "
+                         f"(a frame of F inputs ends when the count is F-1), that an input flag the phase "
+                         f"waits for is one the spec says will come, and that every later phase has a line "
+                         f"that leaves it. In a pipeline:")
+            else:
+                where = ""
             issues.append({"code": "smoke_output_never_valid",
                            "detail": f"In a {SMOKE_CYCLES}-cycle dry run with random inputs (valid on 3 of 4 cycles, "
-                                     f"reset released after 5 cycles) the valid flag for '{data}' never rose. The "
+                                     f"reset released after 5 cycles) the valid flag for '{data}' never rose.{where} The "
                                      f"valid chain is never loaded or is held in reset: check that valid_pipe(0) "
                                      f"<= s_axis_tvalid runs under advance = '1', that advance can be '1' after "
                                      f"reset (output empty), and that the reset polarity matches the spec."})

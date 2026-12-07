@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 from datetime import datetime
 
-from agents.mcp_utils import mcp_read_file, mcp_write_files
+from agents.utils.mcp_utils import mcp_read_file, mcp_write_files
 from services.config import REPO_ROOT
 
 CSV_KEYS = ("input_csv", "output_csv")

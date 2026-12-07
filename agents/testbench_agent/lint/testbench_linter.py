@@ -12,10 +12,10 @@ from __future__ import annotations
 import re
 import tempfile
 
-from agents.lint_utils import compiler_errors
-from agents.mcp_utils import mcp_run_xvhdl, mcp_write_files
+from agents.utils.lint_utils import compiler_errors
+from agents.utils.mcp_utils import mcp_run_xvhdl, mcp_write_files
 from agents.testbench_agent.lint.closed_loop_compare import closed_loop_compare_issues
-from agents.vhdl_version import resolve_vhdl_version, xvhdl_std
+from agents.utils.vhdl_version import resolve_vhdl_version, xvhdl_std
 
 _ENTITY_RE = re.compile(r"\bentity\s+(\w+)\s+is", re.IGNORECASE)
 
@@ -568,7 +568,7 @@ def _compile(spec: dict, rtl: dict, testbench: dict) -> tuple[str | None, list[d
     compiler is None when Vivado is unavailable (static checks only)."""
     dut = rtl.get("entity_name") or spec.get("entity_name") or "design"
     tb_name = testbench.get("entity_name") or f"{dut}_tb"
-    # DUT in the spec's edition (agents/vhdl_version.py); testbench always 2008.
+    # DUT in the spec's edition (agents/utils/vhdl_version.py); testbench always 2008.
     sources = [(f"{dut}.vhd", xvhdl_std(resolve_vhdl_version(spec)), "DUT", rtl.get("code") or ""),
                (f"{tb_name}.vhd", "2008", "testbench", testbench.get("code") or "")]
     with tempfile.TemporaryDirectory() as tmp:

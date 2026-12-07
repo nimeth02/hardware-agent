@@ -1,0 +1,26 @@
+---
+name: test_vector/retry
+description: Added when the manager AI calls the test-vector worker again for the same job (attempt 2, 3, ...) and says how the earlier attempts went.
+metadata:
+  version: 1
+  used_by: agents/test_vector_agent/orchestrator_feedback.py
+inputs:
+- name: ATTEMPT
+  kind: string
+  description: 'which attempt this is: 2, 3, ...'
+  required: true
+template:
+  format:
+    kind: jinja2
+  parser:
+    kind: prompty
+---
+
+
+This is attempt {{ATTEMPT}} for this requirement: your earlier attempt(s)
+were not accepted. The user message carries "attempt_history", one entry
+per earlier attempt: {"attempt", "status", "error", "issues"} — "issues"
+are the CSV validation problems that remained when that attempt stopped.
+
+Avoid every listed problem from the start of this golden model. A result
+that repeats any of them will be rejected again.

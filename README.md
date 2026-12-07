@@ -22,12 +22,11 @@ spec_analyzer ──► rtl_agent ──► testbench_agent ──► project fo
 | Agent | Input → output | How it decides it is done |
 |---|---|---|
 | `spec_analyzer` | requirement text → structured spec (JSON, incl. `vhdl_version`: `93` default or `2008`) | deterministic evaluator finds no gaps; pauses with a question when it does |
-| `rtl_agent` | spec → VHDL RTL in the spec's edition (93 or 2008, rulebook picked by `agents/vhdl_version.py`) | static lint + `xvhdl` compile are clean |
+| `rtl_agent` | spec → VHDL RTL in the spec's edition (93 or 2008, rulebook picked by `agents/utils/vhdl_version.py`) | static lint + `xvhdl` compile are clean |
 | `testbench_agent` | spec + RTL → VHDL-2008 self-checking testbench | static lint + `xvhdl` compile of DUT and testbench are clean |
 | `test_vector_agent` | spec → `test_vectors_in.csv` + `test_vectors_out.csv` via a MATLAB golden model | CSV validator accepts header, rows, ranges |
 | `simulation_agent` | project folder → pass / fail / error + analysis | testbench prints `SIMULATION PASSED` |
 | `implementation_agent` | project folder → WNS, utilization + analysis | flow completes, timing met, part not over-used |
-| `pipeline` | requirement text → spec (you approve it) → RTL, test vectors, testbench, in a fixed order | every step reports `COMPLETE`; the pause for your approval survives a server restart |
 | `orchestrator` | requirement text → the whole flow, autonomously | one LLM calls the agents above as tools and decides what to run next; each stage is recorded in its state and written to `projects/<requirement id>/` |
 
 Every bounded agent follows the same pattern: an LLM **planner** proposes
@@ -54,12 +53,12 @@ enforced, not hoped for.
 
 ```
 agents/                 one package per agent (state, tools, planner, guard, graph) + orchestrator_agent/ (state, steps, tools, tracing, project_writer)
-                        + pipeline_agent/ (fixed-order flow) + vhdl_version.py (which VHDL edition a design uses);
+                        + utils/ (shared helpers: JSON reading, compiler-message cleanup, MCP calls, skill loading, vhdl_version.py);
                         the code checkers live in a lint/ folder inside rtl_agent/, testbench_agent/ and test_vector_agent/
 prompts/                system and planner prompts, one file per agent
 skills/                 markdown rule files loaded into generator prompts (RTL: one rulebook per VHDL edition, RTL_EXAMPLES: complete worked designs shown to the RTL agent when the spec matches, TESTBENCH, TEST_VECTOR)
 mcp_servers/            file_server.py, vivado_server.py (+ vivado_env.py), matlab_server/ (matlab_server.py + matlab_engine.py)
-services/               .env config, LLM client, MCP client, checkpoint store
+services/               .env config, LLM client, MCP client, checkpoint store, knowledge service client
 observability/          tracing callback, run store, SQLite schema
 server/                 FastAPI app (server/app.py), static UI (server/static/, third-party JS in server/static/vendor/) and Streamlit UI (server/streamlit_app.py)
 projects/               example projects the simulation/implementation agents run as-is (see projects/README.md)
@@ -117,8 +116,6 @@ Open <http://localhost:8000>:
   sub-agent, what came back, the sub-agent's own steps and the
   orchestrator's state before/after. A "What was produced" list sums up the
   result; files land in `projects/<requirement id>/`.
-- **Pipeline** tab: the same steps in a fixed order with a pause for you to
-  approve the spec before RTL, test vectors and testbench are generated.
 - **Previous runs** / **Observability**: every run (with the requirement it
   was for), step timing, prompt and response is stored and searchable; steps
   of a nested agent are indented under the step that called it.

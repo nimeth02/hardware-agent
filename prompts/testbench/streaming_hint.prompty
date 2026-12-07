@@ -1,0 +1,39 @@
+---
+name: testbench/streaming_hint
+description: Added last on every call when the spec is a streaming design (has s_axis_tvalid and m_axis_tvalid). Filled in by testbench_generator.streaming_hint.
+metadata:
+  version: 1
+  used_by: agents/testbench_agent/testbench_generator.py
+  notes: 'On 2026-11-03 the first testbench for timing_recovery copied the counter pattern from TEST-VECTOR REPLAY: every output and both handshake flags were compared with the current outputs row, cycle by cycle. The same three findings (streaming_row_compare, streaming_no_handshake_compare, streaming_flag_cycle_compare) opened all four runs from 2026-10-30 to 2026-11-03, because the streaming rule was only a bracket inside step 4 and the rules file had a complete counter testbench but only a gappy streaming sketch.'
+inputs:
+- name: PAYLOAD
+  kind: string
+  description: one expected-beat array per payload column, for example 'exp_tdata for m_axis_tdata'
+  required: true
+- name: WIRES
+  kind: string
+  description: one line per handshake wire, taken from the testbench/streaming_* pieces
+  required: true
+template:
+  format:
+    kind: jinja2
+  parser:
+    kind: prompty
+---
+
+
+THIS DESIGN IS A STREAMING DESIGN (its ports include s_axis_tvalid and
+m_axis_tvalid). Write the testbench by copying the
+COMPLETE STREAMING TESTBENCH from the STREAMING DESIGNS rule
+and change only the entity name, the ports, their widths and the CSV
+columns. Do NOT use the counter pattern of TEST-VECTOR REPLAY, and ignore
+"after the rising edge compare every output with the outputs row" in
+step 4: that is for designs without a stream handshake. For this design:
+- One expected-beat array per payload column: {{PAYLOAD}}. Fill them from the
+  outputs rows with m_axis_tvalid = 1, in order, before replaying the inputs.
+- Every rising edge goes through next_edge, which compares the DUT's beat
+  with the next expected beat. Never compare an output with the CURRENT
+  outputs row (v_m_axis_tdata, v_m_axis_tuser, ...).
+- Never compare s_axis_tready or m_axis_tvalid with the CSV, and never
+  report "missing m_axis_tvalid" or "unexpected m_axis_tvalid".
+{{WIRES}}

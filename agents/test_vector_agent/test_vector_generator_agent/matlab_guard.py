@@ -49,6 +49,7 @@ from pathlib import Path
 
 from langchain_core.tools import BaseTool, StructuredTool
 
+from agents.test_vector_agent.lint.model_equation_check import model_formula_reject
 from agents.test_vector_agent.test_vector_generator_agent.state import (
     MAX_IDENTICAL_REJECTS,
     MAX_RUN_FAILURES,
@@ -873,6 +874,9 @@ def guard_matlab_tools(tools: list[BaseTool], max_failures: int = MAX_RUN_FAILUR
         no_trace = missing_loop_trace(spec, str(kwargs.get("code") or ""))
         if no_trace:
             return "REJECTED: " + no_trace + ". Rewrite and call generate_matlab_script again."
+        wrong_formula = model_formula_reject(spec, str(kwargs.get("code") or ""))
+        if wrong_formula:                           # a spec formula on the wrong samples (model_equation_check.py)
+            return "REJECTED: " + wrong_formula + ". Rewrite and call generate_matlab_script again."
         overruns = loop_index_overruns(str(kwargs.get("code") or ""))
         if overruns:
             return ("REJECTED: a loop reads past the end of a list, so MATLAB would stop with 'Index exceeds the "

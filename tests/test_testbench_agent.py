@@ -8,7 +8,7 @@ import pytest
 from langchain_core.language_models.fake_chat_models import FakeListChatModel
 
 from agents.testbench_agent.state import Action, TestbenchStatus
-from agents.testbench_agent.testbench_agent import TestbenchAgent
+from agents.testbench_agent.testbench_agent import NOT_COMPILED, TestbenchAgent
 from agents.testbench_agent.testbench_decider import Decision, TestbenchDecider
 from agents.testbench_agent.testbench_generator import TestbenchGenerator, parse_testbench_response
 from agents.testbench_agent.testbench_skill_loader import TestbenchSkillLoader
@@ -31,10 +31,11 @@ class FakeGenerator(TestbenchGenerator):
         self.calls: list[dict] = []
 
     def generate(self, spec, rtl, skills=None, previous_testbench=None, lint_issues=None, attempt=1, attempt_history=None,
-                 starting_testbench=None):
+                 starting_testbench=None, knowledge=None):
         self.calls.append({"rtl": rtl, "skills": dict(skills or {}), "previous": previous_testbench,
                            "lint_issues": list(lint_issues or []), "attempt": attempt,
-                           "attempt_history": list(attempt_history or []), "starting": starting_testbench})
+                           "attempt_history": list(attempt_history or []), "starting": starting_testbench,
+                           "knowledge": knowledge})
         return self.tbs.pop(0) if len(self.tbs) > 1 else self.tbs[0]
 
 
@@ -73,9 +74,10 @@ def fake_linter(results):
     return lint
 
 
-def make_agent(tbs, lints, decider=None, loader=None, max_iterations=6):
+def make_agent(tbs, lints, decider=None, loader=None, max_iterations=6, knowledge=None):
     tools = TestbenchAgentTools(generator=FakeGenerator(tbs), decider=decider or FakeDecider(),
-                                skill_loader=loader or FakeSkillLoader(), linter=fake_linter(lints))
+                                skill_loader=loader or FakeSkillLoader(), linter=fake_linter(lints),
+                                knowledge=knowledge or (lambda state: None))    # never the real knowledge service
     return TestbenchAgent(tools=tools, max_iterations=max_iterations)
 
 
@@ -198,12 +200,138 @@ def test_skill_loader_failure_is_a_warning_not_a_failure():
     assert out["skills_used"] == [] and any("mcp down" in w for w in out["warnings"])
 
 
+def test_a_testbench_the_compiler_never_saw_is_complete_but_says_so():
+    """Run 964f9ce2 (2026-11-25): Vivado could not be loaded and the testbench
+    ended COMPLETE with nothing saying it was never compiled."""
+    out = make_agent([GOOD_TB], [{"compiler": None, "issues": []}]).run(SPEC, RTL)
+    assert out["status"] == TestbenchStatus.COMPLETE.value
+    assert out["warnings"] == [NOT_COMPILED] and "NOT compiled" in NOT_COMPILED
+    uncompiled = {"compiler": None, "issues": [{"code": "name_mismatch", "detail": "Testbench entity is 'tb_wrong'"}]}
+    out = make_agent([BAD_TB, GOOD_TB], [uncompiled, CLEAN]).run(SPEC, RTL)
+    assert out["status"] == TestbenchStatus.COMPLETE.value and out["warnings"] == []    # the final file was compiled
+
+
+# ── knowledge service before every write (the same as the RTL agent) ─────
+
+COMPILE_ERROR = {"compiler": "xvhdl", "issues": [
+    {"code": "compile_error", "detail": "testbench: ERROR: [VRFC 10-2989] 'v_count' is not declared [counter4_tb.vhd:40]"}]}
+FOUND_FOR_WRITE = [{"kind": "example", "number": None, "title": "demapper | tb/llr_demap16_tb.vhd", "pages": None,
+                    "text": "entity llr_demap16_tb is"}]
+FOUND_FOR_FIX = [{"kind": "known_error", "number": "2.3", "title": "not declared", "pages": None,
+                  "text": "Cause. The variable is used before its declaration."}]
+
+
+def fake_knowledge(asked: list):
+    """Stands in for the knowledge service: one look-up record per write, from
+    the state it is handed (an example for the first write, a known error for a fix)."""
+    def knowledge(state):
+        asked.append(state)
+        fixing = bool((state.get("lint") or {}).get("issues"))
+        return {"question": "Fix this compiler error" if fixing else "Write the testbench", "sent_chars": 900,
+                "found": FOUND_FOR_FIX if fixing else FOUND_FOR_WRITE, "seconds": 5.0, "error": None}
+    return knowledge
+
+
+def test_every_testbench_write_carries_what_the_knowledge_service_found():
+    asked: list[dict] = []
+    agent = make_agent([BAD_TB, GOOD_TB], [COMPILE_ERROR, CLEAN], knowledge=fake_knowledge(asked))
+    out = agent.run(SPEC, RTL)
+    assert out["status"] == TestbenchStatus.COMPLETE.value and out["warnings"] == []
+    first, fix = agent.tools.generator.calls
+    assert first["knowledge"] == "--- EXAMPLE DESIGN: demapper | tb/llr_demap16_tb.vhd\nentity llr_demap16_tb is"
+    assert fix["knowledge"] == "--- KNOWN ERROR: 2.3 not declared\nCause. The variable is used before its declaration."
+    before_write, before_fix = asked                                          # the service is handed the state itself
+    assert before_write["spec"] == SPEC and before_write["rtl"] == RTL and before_write["testbench"] is None
+    assert before_write["skills"] == SKILLS
+    assert before_fix["testbench"] == BAD_TB and before_fix["lint"]["issues"] == COMPILE_ERROR["issues"]
+    assert "knowledge" not in out                                             # kept out of the result the manager reads
+
+
+def test_the_testbench_state_keeps_what_was_found_for_the_latest_write():
+    from agents.testbench_agent.state import initial_state
+
+    agent = make_agent([BAD_TB, GOOD_TB], [COMPILE_ERROR, CLEAN], knowledge=fake_knowledge([]))
+    final = agent.graph.invoke(initial_state(SPEC, RTL))
+    assert final["knowledge"]["found"] == FOUND_FOR_FIX and final["knowledge"]["error"] is None
+    untouched = make_agent([GOOD_TB], [CLEAN])                                # a tool that returns nothing
+    assert untouched.graph.invoke(initial_state(SPEC, RTL))["knowledge"] is None
+
+
+def test_each_testbench_look_up_is_recorded_in_the_run_for_the_ui(tmp_path):
+    from observability.agent_run import observe_run
+    from observability.run_store import AgentRunStore
+
+    store = AgentRunStore(tmp_path / "runs.db")
+    agent = make_agent([BAD_TB, GOOD_TB], [COMPILE_ERROR, CLEAN], knowledge=fake_knowledge([]))
+    with observe_run("testbench_agent", {}, store=store) as run:
+        run.set_result(agent.run(SPEC, RTL))
+    events = [e for e in store.get_run(run.run_id)["events"] if e["event_type"] == "knowledge"]
+    assert [e["status"] for e in events] == ["ok", "ok"]                      # one per write: the first one, then the fix
+    assert [e["data"] for e in events] == [                                   # stage tells the UI it was the testbench
+        {"stage": "generate_testbench", "round": 2, "question": "Write the testbench", "sent_chars": 900,
+         "found": FOUND_FOR_WRITE, "seconds": 5.0, "error": None},
+        {"stage": "generate_testbench", "round": 3, "question": "Fix this compiler error", "sent_chars": 900,
+         "found": FOUND_FOR_FIX, "seconds": 5.0, "error": None},
+    ]
+
+
+def test_a_testbench_knowledge_failure_is_one_warning_not_a_failure():
+    def down(state):
+        return {"question": "Write the testbench", "sent_chars": 900, "found": [], "seconds": 2.0,
+                "error": "The knowledge service is not running"}
+
+    other_error = {"compiler": "xvhdl", "issues": [{"code": "compile_error", "detail": "other"}]}
+    agent = make_agent([BAD_TB, BAD_TB, GOOD_TB], [COMPILE_ERROR, other_error, CLEAN], knowledge=down)
+    out = agent.run(SPEC, RTL)
+    assert out["status"] == TestbenchStatus.COMPLETE.value
+    assert out["warnings"] == ["knowledge service not used: The knowledge service is not running"]   # said once
+    assert all(not c["knowledge"] for c in agent.tools.generator.calls)
+
+
+def test_a_crashing_testbench_knowledge_tool_does_not_stop_the_run():
+    def crash(state):
+        raise RuntimeError("boom")
+
+    out = make_agent([BAD_TB, GOOD_TB], [COMPILE_ERROR, CLEAN], knowledge=crash).run(SPEC, RTL)
+    assert out["status"] == TestbenchStatus.COMPLETE.value
+    assert out["warnings"] == ["knowledge service not used: boom"]
+
+
+def test_the_testbench_generator_adds_the_knowledge_text_before_the_spec_hints():
+    from agents.testbench_agent.testbench_generator import streaming_hint
+    from prompts.library import get_prompt
+
+    class Spy(FakeListChatModel):
+        seen: list = []
+
+        def _call(self, messages, *args, **kwargs):
+            Spy.seen.append(messages)
+            return super()._call(messages, *args, **kwargs)
+
+    Spy.seen = []
+    gen = TestbenchGenerator(llm=Spy(responses=['{"entity_name": "counter4_tb", "code": "x"}'] * 5))
+    gen.generate(SPEC, RTL, SKILLS, knowledge="EXAMPLE: demapper tb")                          # the first write
+    gen.generate(SPEC, RTL, SKILLS, previous_testbench=BAD_TB, lint_issues=COMPILE_ERROR["issues"],
+                 knowledge="CAUSE: line 40")                                                   # a fix
+    stream_rtl = {"entity_name": "timing_recovery", "code": "entity timing_recovery is end;"}
+    gen.generate(TIMING_RECOVERY_SPEC, stream_rtl, SKILLS, knowledge="EXAMPLE: timing tb")     # a streaming design
+    gen.generate(SPEC, RTL, SKILLS)                                                           # nothing found: no block
+    gen.generate(SPEC, RTL, SKILLS, previous_testbench=BAD_TB, lint_issues=COMPILE_ERROR["issues"], knowledge="")
+    first, fix, stream, bare_write, bare_fix = (messages[0].content for messages in Spy.seen)
+    assert first.endswith(get_prompt("testbench/knowledge") + "EXAMPLE: demapper tb")   # a counter has no hint after it
+    assert fix.endswith(get_prompt("testbench/knowledge") + "CAUSE: line 40") and "You are now FIXING" in fix
+    hint = streaming_hint(TIMING_RECOVERY_SPEC)
+    assert get_prompt("testbench/knowledge") + "EXAMPLE: timing tb" in stream and stream.endswith(hint)   # the hint stays last
+    assert get_prompt("testbench/knowledge") not in bare_write and get_prompt("testbench/knowledge") not in bare_fix
+
+
 def test_generator_failure_fails_the_run():
     class Exploding(FakeGenerator):
         def generate(self, *a, **k):
             raise RuntimeError("llm down")
     tools = TestbenchAgentTools(generator=Exploding([GOOD_TB]), decider=FakeDecider(),
-                                skill_loader=FakeSkillLoader(), linter=fake_linter([CLEAN]))
+                                skill_loader=FakeSkillLoader(), linter=fake_linter([CLEAN]),
+                                knowledge=lambda state: None)
     out = TestbenchAgent(tools=tools).run(SPEC, RTL)
     assert out["status"] == TestbenchStatus.FAILED.value and "llm down" in out["error"]
 
@@ -253,7 +381,7 @@ def test_placeholder_rtl_fails_fast_without_iterating():
 
 
 def test_compiler_errors_are_stable_and_quote_the_source_line():
-    from agents.lint_utils import compiler_errors
+    from agents.utils.lint_utils import compiler_errors
     src = "line one\nclk <= not clk after period_ns/2 ns;\nline three"
     out = ("ERROR: [VRFC 10-724] found '0' definitions of operator \"/\" "
            "[C:/Users/me/AppData/Local/Temp/tmpab12cd/counter4_tb.vhd:2]\n"
@@ -684,8 +812,8 @@ def test_streaming_rules_apply_without_an_m_axis_tready_port_and_flag_compares_a
     assert [i["code"] for i in _streaming_checks(stream, stray_var)] == ["no_m_axis_tready_port"]
 
     # the LLR shape (all four handshake wires) is unchanged: the full handshake is still required
-    from prompts.testbench_agent_prompt import TESTBENCH_AGENT_SYSTEM_PROMPT
-    assert "no m_axis_tready" in TESTBENCH_AGENT_SYSTEM_PROMPT and "FIRST 20" in TESTBENCH_AGENT_SYSTEM_PROMPT
+    from prompts.library import get_prompt
+    assert "no m_axis_tready" in get_prompt("testbench/system") and "FIRST 20" in get_prompt("testbench/system")
 
 
 def test_expected_field_read_from_the_wrong_column_is_caught():

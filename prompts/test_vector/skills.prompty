@@ -1,0 +1,19 @@
+---
+name: test_vector/skills
+description: Added after test_vector/system, followed by the loaded rule files.
+metadata:
+  version: 1
+  used_by: agents/test_vector_agent/test_vector_generator_agent/test_vector_generator.py
+template:
+  format:
+    kind: jinja2
+  parser:
+    kind: prompty
+---
+
+
+TEST-VECTOR RULES (SKILLS)
+The following rule files were loaded from the project's skills library.
+They are mandatory: script structure, CSV layout and coverage must follow
+them exactly.
+

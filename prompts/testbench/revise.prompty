@@ -1,0 +1,29 @@
+---
+name: testbench/revise
+description: 'Added on a retry when the previous attempt''s testbench is handed over too: revise it, do not write a new one.'
+metadata:
+  version: 1
+  used_by: agents/testbench_agent/orchestrator_feedback.py
+template:
+  format:
+    kind: jinja2
+  parser:
+    kind: prompty
+---
+
+
+The user message also carries "previous_code": the testbench your previous
+attempt delivered. It compiled and passed lint; it failed only on what
+"attempt_history" reports (usually a "downstream" simulation failure).
+REVISE that code, do not start again:
+- Edit "previous_code" in place and return the SAME file with only the
+  parts the reported failures need changed. Keep the entity name, the DUT
+  instance, the CSV reading, the clock and reset, and every compare that
+  was not reported as wrong.
+- Trace each reported failure to the lines that cause it (the compare
+  timing, the row order, a file name, a missing handshake input) and change
+  those; do not rewrite working parts in a new style, that only adds new
+  mistakes.
+- Keep the testbench-rule skills satisfied in the parts you touch.
+- If a failure cannot be fixed without restructuring one process (for
+  example the compare loop), change that one part and say so in "notes".

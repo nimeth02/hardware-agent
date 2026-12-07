@@ -155,19 +155,21 @@ def test_the_first_run_is_at_least_as_long_as_the_test_vectors_need():
     tb = "entity t is end;\narchitecture a of t is\n  constant clk_period  : time := 10 ns;\nbegin end;"
     csv_text = "cycle,aclk,s_axis_tvalid,s_axis_tdata\n" + "\n".join(f"{c},1,1,{c}" for c in range(24000)) + "\n"
     project = {**PROJECT, "testbench_code": tb, "test_vectors_in_csv": csv_text}
-    assert sim_time_for(project, "10us") == "289us"                       # 24000 * 1.2 + 100 clocks of 10 ns
+    assert sim_time_for(project, "10us") == "299us"                       # 24000 * 1.2 + 1100 clocks of 10 ns
     assert sim_time_for(project, "500us") == "500us"                      # a longer request is kept
-    assert sim_time_for({**project, "testbench_code": "no constant here", "spec": {"clock": {"frequency_mhz": 50}}}, "10us") == "578us"
-    assert sim_time_for({**project, "testbench_code": "", "spec": {}}, "10us") == "289us"   # default 10 ns
+    assert sim_time_for({**project, "testbench_code": "no constant here", "spec": {"clock": {"frequency_mhz": 50}}}, "10us") == "598us"
+    assert sim_time_for({**project, "testbench_code": "", "spec": {}}, "10us") == "299us"   # default 10 ns
     assert sim_time_for(PROJECT, "10us") == "10us"                        # no CSV text: unchanged
     assert sim_time_for({**project, "test_vectors_in_csv": "cycle,aclk\n"}, "10us") == "10us"   # header only
     assert sim_time_for(project, "bogus") == "bogus"
     short = {**project, "test_vectors_in_csv": "cycle,aclk\n" + "\n".join(f"{c},1" for c in range(50)) + "\n"}
-    assert sim_time_for(short, "10us") == "10us"                          # 50 rows fit in 10 us
+    assert sim_time_for(short, "20us") == "20us"                          # 50 rows + the end wait fit in 20 us
+    # 50 rows still get room for the testbench's end wait (up to 1000 edges, 2026-12-02)
+    assert sim_time_for(short, "10us") == "11600ns"                       # 50 * 1.2 + 1100 clocks
 
     agent = make_agent(sims=[SIM_NO_MARKER, SIM_PASS], loader=FakeLoader(project))
     agent.run("counter4", "10us")
-    assert agent.tools.simulator.calls == ["289us", "578us"]              # first run sized to the vectors, rerun doubled
+    assert agent.tools.simulator.calls == ["299us", "598us"]              # first run sized to the vectors, rerun doubled
 
 
 def test_reruns_are_capped():
@@ -544,9 +546,9 @@ Note: SIMULATION FAILED"""
     SimulationAnalyst(Llm()).analyze(PROJECT, COMPILE_OK, {**SIM_FAIL, "sim_output": log})
     assert "failing_beats" not in seen and seen["python_check_allowed"] is False
 
-    from prompts.simulation_agent_prompt import SIMULATION_AGENT_SYSTEM_PROMPT
-    assert '"test_vectors"' in SIMULATION_AGENT_SYSTEM_PROMPT and "failing_beats" in SIMULATION_AGENT_SYSTEM_PROMPT
-    assert "python_check" in SIMULATION_AGENT_SYSTEM_PROMPT and "CHECK beat=" in SIMULATION_AGENT_SYSTEM_PROMPT
+    from prompts.library import get_prompt
+    assert '"test_vectors"' in get_prompt("simulation/system") and "failing_beats" in get_prompt("simulation/system")
+    assert "python_check" in get_prompt("simulation/system") and "CHECK beat=" in get_prompt("simulation/system")
 
 
 def test_the_blamed_agent_gets_the_failing_rows_and_the_first_error_lines():
@@ -603,9 +605,8 @@ def test_the_blamed_agent_gets_the_failing_rows_and_the_first_error_lines():
     assert "log_excerpt" not in downstream_note(Stage.SIMULATE, {"verdict": "fail"})
 
     # the RTL and testbench retry prompts tell the agents what the two fields are
-    from prompts.rtl_agent_prompt import RTL_RETRY_ADDENDUM
-    from prompts.testbench_agent_prompt import TESTBENCH_RETRY_ADDENDUM
-    for addendum in (RTL_RETRY_ADDENDUM, TESTBENCH_RETRY_ADDENDUM):
+    from prompts.library import get_prompt
+    for addendum in (get_prompt("rtl/retry", ATTEMPT=2), get_prompt("testbench/retry", ATTEMPT=2)):
         assert "failing_beats" in addendum and "log_excerpt" in addendum and "input_row" in addendum
 
 
@@ -686,11 +687,11 @@ def test_the_analyst_runs_its_own_python_check_and_the_arithmetic_wins():
     assert check_verdict("CHECK beat=1 got_matches_spec=no expected_matches_spec=no\n"
                          "CHECK beat=2 got_matches_spec=yes expected_matches_spec=no") == "test_vectors"
     from agents.simulation_agent.simulation_analyst import check_rule_hint
-    from prompts.simulation_agent_prompt import SIMULATION_AGENT_SYSTEM_PROMPT
+    from prompts.library import get_prompt
     hint = check_rule_hint("test_vectors", {"stdout": both_wrong})
     assert "ALL 2 failing beats" in hint and "MUST be 'test_vectors'" in hint and "Whatever the design" in hint
-    assert "expected does NOT match the spec on ANY beat" in SIMULATION_AGENT_SYSTEM_PROMPT
-    assert "CLOSED-LOOP DESIGNS" in SIMULATION_AGENT_SYSTEM_PROMPT and "TOL_SYM" in SIMULATION_AGENT_SYSTEM_PROMPT
+    assert "expected does NOT match the spec on ANY beat" in get_prompt("simulation/system")
+    assert "CLOSED-LOOP DESIGNS" in get_prompt("simulation/system") and "TOL_SYM" in get_prompt("simulation/system")
 
     project = {**PROJECT, "spec": {"entity_name": "llr_demap16", "reset": {"name": "aresetn", "active": "low"}},
                "test_vectors_in_csv": LLR_IN_CSV, "test_vectors_out_csv": LLR_OUT_CSV}
@@ -794,8 +795,8 @@ def test_deadlocks_on_idle_rows_are_blamed_on_the_testbench_not_the_rtl():
     SimulationAnalyst(llm=CapturingLLM()).analyze({**PROJECT, "test_vectors_in_csv": csv_text}, {"status": "ok"},
                                                   {"outcome": "failed", "sim_output": log})
     assert "idle row" in seen["fixed_rule_hint"]
-    from prompts.simulation_agent_prompt import SIMULATION_AGENT_SYSTEM_PROMPT
-    assert "never rose" in SIMULATION_AGENT_SYSTEM_PROMPT and "idle row" in SIMULATION_AGENT_SYSTEM_PROMPT
+    from prompts.library import get_prompt
+    assert "never rose" in get_prompt("simulation/system") and "idle row" in get_prompt("simulation/system")
 
 
 def test_a_log_cut_at_the_size_limit_is_not_read_as_a_frozen_handshake():
@@ -924,8 +925,8 @@ def test_flag_compares_per_cycle_are_blamed_on_the_testbench_not_the_rtl_timing(
     out = SimulationAnalyst(llm=CapturingLLM()).analyze(PROJECT, {"status": "ok"}, {"outcome": "failed", "sim_output": log})
     assert "cycle by cycle" in seen["fixed_rule_hint"] and seen["python_check_allowed"] is False
     assert out["fixed_rule"] == hint                                     # travels with the blame note
-    from prompts.simulation_agent_prompt import SIMULATION_AGENT_SYSTEM_PROMPT
-    assert "missing" in SIMULATION_AGENT_SYSTEM_PROMPT and "log_truncated_chars" in SIMULATION_AGENT_SYSTEM_PROMPT
+    from prompts.library import get_prompt
+    assert "missing" in get_prompt("simulation/system") and "log_truncated_chars" in get_prompt("simulation/system")
 
 
 def test_a_cut_log_tells_the_llm_analyst_so_and_totals_do_not_feed_the_value_rules():
@@ -964,8 +965,8 @@ def test_decimating_designs_take_the_stimulus_from_the_expected_rows_cycle():
     # one beat out per beat in (the LLR demapper): the k-th input beat, as before
     one_to_one = failing_beats(LLR_LOG, LLR_IN_CSV, LLR_OUT_CSV, {"reset": {"name": "aresetn", "active": "low"}})
     assert one_to_one[0]["input_cycle"] == "4" and "input_row_note" not in one_to_one[0]
-    from prompts.simulation_agent_prompt import SIMULATION_AGENT_SYSTEM_PROMPT
-    assert "input_row_note" in SIMULATION_AGENT_SYSTEM_PROMPT
+    from prompts.library import get_prompt
+    assert "input_row_note" in get_prompt("simulation/system")
 
 
 TR_SPEC = {"entity_name": "timing_recovery", "reset": {"name": "aresetn", "active": "low"},
@@ -1128,8 +1129,9 @@ def test_inside_values_put_the_chips_loop_registers_next_to_the_models_for_the_f
     from agents.orchestrator_agent.state import Stage
     note = downstream_note(Stage.SIMULATE, {"verdict": "fail", "likely_cause": "rtl", "inside_values": both})
     assert note["inside_values"]["first_difference"] == both["first_difference"]
-    from prompts.rtl_agent_prompt import RTL_RETRY_ADDENDUM
-    assert "inside_values" in RTL_RETRY_ADDENDUM and "register where the chip parts from the model" in RTL_RETRY_ADDENDUM
+    from prompts.library import get_prompt
+    retry = get_prompt("rtl/retry", ATTEMPT=2)
+    assert "inside_values" in retry and "register where the chip parts from the model" in retry
 
 
 def test_the_analyst_attaches_inside_values_when_the_project_has_a_wave_file(tmp_path):
@@ -1164,3 +1166,81 @@ def test_the_analyst_attaches_inside_values_when_the_project_has_a_wave_file(tmp
     # no wave file, no trace: nothing attached, nothing breaks
     plain = {**project, "dir": str(tmp_path / "nowhere"), "loop_trace_csv": None}
     assert "inside_values" not in SimulationAnalyst(Llm()).analyze(plain, COMPILE_OK, {**SIM_FAIL, "sim_output": log})
+
+
+def test_a_model_whose_loop_never_locked_is_blamed_not_the_rtl():
+    """timing_recovery 14:53 (2026-11-30): the RTL was the file that passed on
+    11-25; the model's loop error never shrank (wrong samples in the mid-point
+    formula). The analyst blamed the RTL three times and it was rewritten twice."""
+    from agents.simulation_agent.simulation_analyst import unsettled_model_reason
+
+    def trace(errors):
+        return "beat,cycle,mu8,e,v,acc\n" + "".join(f"{k},{4 * k},123,{e},0,0\n" for k, e in enumerate(errors))
+
+    wandering = trace([0.37 if k % 3 else -1.08 for k in range(200)])
+    locked = trace([0.72 * 0.8 ** k for k in range(20)] + [0.03 if k % 2 else -0.02 for k in range(180)])
+    log = ("Error: beat 64 (input cycle 269): m_axis_tdata expected I=-1446 Q=-1446 got I=-1792 Q=-1792 (tolerance 4)\n"
+           "Error: beat 65 (input cycle 273): m_axis_tdata expected I=-1459 Q=-1459 got I=-1792 Q=-1792 (tolerance 4)\n"
+           "Note: mismatches: 268\nNote: SIMULATION FAILED\n")
+    reason = unsettled_model_reason(log, wandering)
+    assert reason.startswith("FIXED RULE (golden model never locked)") and "likely_cause MUST be 'test_vectors'" in reason
+    assert unsettled_model_reason(log, locked) is None and unsettled_model_reason(log, None) is None
+
+    asked = []
+
+    class Llm:
+        def invoke(self, messages, config=None):
+            asked.append(str(messages))
+
+            class R:
+                content = '{"verdict": "fail", "likely_cause": "rtl", "failures": [], "summary": "s", "suggested_fix": "f"}'
+            return R()
+
+    sim = {"outcome": "failed", "sim_output": log}
+    out = SimulationAnalyst(Llm()).analyze({**PROJECT, "loop_trace_csv": wandering}, COMPILE_OK, sim)
+    assert out["likely_cause"] == "test_vectors" and out["overridden_cause"] == "rtl" and out["fixed_rule"] == reason
+    assert "golden model never locked" in asked[-1]                     # the analyst was told before it answered
+
+    out = SimulationAnalyst(Llm()).analyze({**PROJECT, "loop_trace_csv": locked}, COMPILE_OK, sim)   # a model that locks:
+    assert out["likely_cause"] == "rtl" and "overridden_cause" not in out                            # the LLM's call stands
+
+
+def test_only_the_last_beats_missing_and_every_arrived_beat_right_blames_the_testbench_end_wait():
+    """viterbi_decoder, 2026-12-01 18:19 (run c0c38dae): the RTL was correct
+    but needed 17 more ticks per frame than the stored example; the testbench
+    waited a fixed 16 edges after its last input row, 80 of 96 beats had
+    arrived and all were right. The beat-count rule named the RTL and a
+    correct RTL was rewritten twice."""
+    from pathlib import Path
+
+    from agents.simulation_agent.simulation_analyst import beat_count_hint, fixed_rule_hint, short_end_wait_hint
+    log = ("## if {[catch {run 10us} err]} { puts \"ERROR: run 10us failed: $err\" }\n"
+           "Error: missing output beats: expected 96 got 80\n"
+           "Time: 2876 ns  Iteration: 0  Process: /viterbi_decoder_tb/stimulus\n"
+           "Note: mismatches: 1\nNote: SIMULATION FAILED")
+    hint = short_end_wait_hint(log)
+    assert hint and "expected 96 got 80" in hint and "all 80 beats" in hint and "last 16 beat(s)" in hint
+    assert "likely_cause MUST be 'testbench'" in hint and "while k_exp < n_exp" in hint
+    assert "Do not blame the RTL" in hint and "likely_cause is 'rtl'" in hint      # the one exception is named
+    assert fixed_rule_hint(log) == hint                     # it speaks before the beat-count rule
+    assert beat_count_hint(log) and "'rtl'" in beat_count_hint(log)                # which used to name the RTL
+
+    # the real log of that run, when it is still on this machine
+    real = Path("projects/task_4_hard_decision_viterbi_d_T-18.19_D-01.12.2026/work_proj/xsim_3892.backup.log")
+    if real.exists():
+        assert fixed_rule_hint(real.read_text(errors="replace")) == hint
+
+    # one wrong beat, one extra beat or a stuck handshake: not this rule
+    assert short_end_wait_hint("Error: beat 3 (input cycle 9): m_axis_tdata expected '0' got '1'\n" + log) is None
+    assert short_end_wait_hint("Error: cycle 207: unexpected output beat\n" + log) is None
+    assert short_end_wait_hint("Error: cycle 3: s_axis_tready never rose (deadlock)\n" + log) is None
+    # no beat at all arrived: nothing proves the design right
+    assert short_end_wait_hint("Error: missing output beats: expected 96 got 0") is None
+    assert short_end_wait_hint(None) is None and short_end_wait_hint("Note: SIMULATION PASSED") is None
+
+    # vectors the CSV files prove wrong keep the vector rule (and its forced blame)
+    spec = {"ports": [{"name": "aresetn", "direction": "input", "width": "1"}]}
+    constant_in = "cycle,aresetn,s_axis_tvalid,s_axis_tdata\n" + "\n".join(f"{c},1,1,7" for c in range(20))
+    out_csv = "cycle,m_axis_tvalid,m_axis_tdata\n" + "\n".join(f"{c},1,1" for c in range(20))
+    forced = fixed_rule_hint("Error: missing output beats: expected 20 got 5", constant_in, out_csv, spec)
+    assert forced and "THE GOLDEN VECTORS ARE WRONG" in forced

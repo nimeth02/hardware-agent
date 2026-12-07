@@ -18,12 +18,11 @@ agent, report exactly what is needed instead of changing those modules.
   `/resume` return `{run_id, status:"running"}` immediately and execute in a
   BackgroundTask; `GET /api/agent-runs/{id}/stream` is SSE (`step` events,
   then `done`). `GET /api/agent-runs?agent_name=` and `/api/agent-runs/{id}`.
-- Pipeline API: `POST /api/pipeline/start`, `POST /api/pipeline/{thread_id}/resume`.
 - UI is plain vanilla JS, no build step, no frameworks, no CDN scripts. Light
   theme via CSS tokens in `:root`. Tabs: Agents (default; sub-tabs Run /
-  Previous runs), Pipeline, Observability. Helpers in app.js:
-  `$`, `$all`, `escapeHtml`, `renderSuggestions`, `renderTimings`,
-  `renderLint`, `detailsBlock`, `watchRun` (SSE follower), `showAgentRun`.
+  Previous runs), Observability. Helpers in app.js:
+  `$`, `$all`, `escapeHtml`, `renderSuggestions`, `fillLintList`,
+  `detailsBlock`, `watchRun` (SSE follower), `showAgentRun`.
 - Header tab handler is scoped to `header .tab-btn` / `main > .tab`; sub-tabs
   use `.subnav .tab-btn` / `.subtab`. Keep that separation.
 

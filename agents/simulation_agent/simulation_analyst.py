@@ -19,12 +19,13 @@ from pathlib import Path
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
-from agents.json_utils import extract_json
+from agents.utils.json_utils import extract_json
 from agents.simulation_agent.inside_values import WAVES_PATH, inside_values
 from agents.simulation_agent.state import AGENT_NAME
+from agents.test_vector_agent.lint.loop_settle_check import loop_not_settled_issue
 from agents.test_vector_agent.lint.test_vector_validator import spec_output_rate
 from observability.callback import ObservabilityCallbackHandler
-from prompts.simulation_agent_prompt import SIMULATION_AGENT_SYSTEM_PROMPT
+from prompts.library import get_prompt
 from services.llm_client import get_llm
 
 
@@ -625,14 +626,58 @@ def stuck_output_hint(sim_output) -> str | None:
     return None
 
 
+def short_end_wait_hint(sim_output) -> str | None:
+    """A fixed-rule reading of a run whose ONLY complaint is the total, or None.
+
+    "missing output beats: expected A got B" with no per-beat mismatch line,
+    no unexpected beat and no deadlock line means every one of the B beats
+    that arrived was compared in order and was right. A design whose strobe
+    or arithmetic is wrong does not produce B correct beats in a row; a
+    design that is correct but needs more clock ticks than the testbench
+    waits after its last input row does exactly this.
+    viterbi_decoder, 2026-12-01 18:19 (run c0c38dae): the first RTL walked
+    back 1 trellis step per tick where the stored example walks 2, so each
+    frame came 17 ticks later; the testbench waited a fixed 16 edges, 80 of
+    96 beats had arrived, all correct. The beat-count rule named the RTL,
+    the correct RTL was rewritten twice (the third version sends one beat
+    too many) and correct test vectors were re-made. Re-run by hand with a
+    64-edge wait: 0 mismatches."""
+    if not isinstance(sim_output, str) or _NEVER_ROSE.search(sim_output) or _UNEXPECTED_BEAT.search(sim_output):
+        return None
+    totals = _MISSING_BEATS.search(sim_output)
+    if not totals or _expected_got_pairs(sim_output):
+        return None
+    expected, got = int(totals.group(1)), int(totals.group(2))
+    if not 0 < got < expected:
+        return None
+    return (f"FIXED RULE (not a guess): the only complaint of this run is the total ('missing output beats: expected "
+            f"{expected} got {got}'). There is no 'expected X got Y' line for any beat, no unexpected beat and no "
+            f"deadlock line: all {got} beats that arrived were compared in order and every one was RIGHT. A design "
+            f"with a wrong strobe, a wrong beat count per frame or wrong arithmetic does not produce {got} correct "
+            f"beats in a row. The last {expected - got} beat(s) had simply not come out yet when the testbench "
+            f"stopped waiting: the design needs more clock ticks between its last input and its last output than "
+            f"the fixed number of edges the testbench waits after its last input row. likely_cause MUST be "
+            f"'testbench'. Do not blame the RTL's strobe / valid logic or its counters, and do not ask for the test "
+            f"vectors to be re-made. suggested_fix must say: after the last input row, keep calling the edge "
+            f"procedure UNTIL every expected beat has been counted (`while k_exp < n_exp`), with an upper limit of "
+            f"at least 2000 edges after which the missing beats are reported; never a fixed short count such as "
+            f"`for i in 1 to 16 loop`. The ONE exception: when testbench_code already waits like that (until all "
+            f"expected beats arrived, or for 1000 or more edges), the design stopped sending for good and "
+            f"likely_cause is 'rtl'.")
+
+
 def fixed_rule_hint(sim_output, inputs_csv=None, outputs_csv=None, spec=None) -> str | None:
     """The first fixed rule that applies to the mismatch lines, or None. The
     flag rule comes first: when the testbench checks WHEN the design answers,
-    none of its other lines can be trusted. The beat-count rule comes before
+    none of its other lines can be trusted. The beat-count rules come before
     the value rules: a wrong number of beats makes every value line a beat
-    compared out of step."""
+    compared out of step. Of the two, the end-wait rule (all arrived beats
+    right, only the last ones missing) comes first unless the CSV files
+    prove the vectors wrong."""
+    vectors_note = wrong_vectors_reason(inputs_csv, outputs_csv, spec)
     return (flag_cycle_compare_hint(sim_output)
-            or beat_count_hint(sim_output, wrong_vectors_reason(inputs_csv, outputs_csv, spec))
+            or (None if vectors_note else short_end_wait_hint(sim_output))
+            or beat_count_hint(sim_output, vectors_note)
             or shifted_values_hint(sim_output) or all_zero_output_hint(sim_output)
             or stuck_output_hint(sim_output)
             or idle_row_deadlock_hint(sim_output, inputs_csv))
@@ -686,6 +731,25 @@ def forced_vector_cause(sim_output, inputs_csv, outputs_csv, spec) -> str | None
     if note and flag_cycle_compare_hint(sim_output) is None and beat_count_hint(sim_output, note):
         return "test_vectors"
     return None
+
+
+def unsettled_model_reason(sim_output, loop_trace_csv) -> str | None:
+    """Why the golden MODEL is wrong, read from its own loop values
+    (loop_trace.csv): its loop error never shrank, so it never locked and its
+    expected outputs cannot judge any RTL. None when the trace is fine, is
+    missing, or the testbench compares WHEN the design answers (that rule
+    comes first, as for forced_vector_cause).
+    timing_recovery, 2026-11-30 14:53: the model read the wrong samples in
+    the mid-point formula, its mu wandered over 50 values; the RTL was the
+    file that passed on 11-25, the analyst blamed it three times and it was
+    rewritten twice. The vector checker now rejects such a model before
+    simulation; this is the safety net when one still gets through."""
+    issue = loop_not_settled_issue(loop_trace_csv)
+    if not issue or flag_cycle_compare_hint(sim_output) is not None:
+        return None
+    return (f"FIXED RULE (golden model never locked): {issue['detail']} THE GOLDEN VECTORS ARE WRONG, so these "
+            f"mismatches say nothing about the design: likely_cause MUST be 'test_vectors'. Do not blame the RTL or "
+            f"the testbench, and do not ask for the RTL to be changed on this evidence.")
 
 
 # "beat k (input cycle N): ..." — beat k is the k-th (from 0) output beat the
@@ -903,7 +967,7 @@ class SimulationAnalyst:
         verdict or a python_check, else None)."""
         handler = ObservabilityCallbackHandler(source=AGENT_NAME)
         response = self.llm.invoke(
-            [SystemMessage(content=SIMULATION_AGENT_SYSTEM_PROMPT), HumanMessage(content=json.dumps(payload, indent=2))],
+            [SystemMessage(content=get_prompt("simulation/system")), HumanMessage(content=json.dumps(payload, indent=2))],
             config={"callbacks": [handler]},
         )
         raw = str(response.content)
@@ -942,6 +1006,10 @@ class SimulationAnalyst:
         if hint:
             payload["fixed_rule_hint"] = hint
         forced_cause = forced_vector_cause(sim_output, in_csv, out_csv, spec)
+        unsettled = unsettled_model_reason(sim_output, project.get("loop_trace_csv"))
+        if unsettled:                       # the model's own loop values prove it wrong: no other rule can outweigh that
+            hint = payload["fixed_rule_hint"] = unsettled
+            forced_cause = "test_vectors"
         if beats:
             payload["failing_beats"] = beats
         if inside:
@@ -989,7 +1057,8 @@ class SimulationAnalyst:
         if hint:
             analysis["fixed_rule"] = hint     # travels with the blame note, word for word (blame.downstream_note)
         # The ONE override left: the vectors are provably wrong by code that read the CSV files
-        # themselves (constant input / the strobe never fires), no LLM arithmetic involved. Blaming
+        # themselves (constant input / the strobe never fires / the model's loop error never
+        # shrinks in loop_trace.csv), no LLM arithmetic involved. Blaming
         # the RTL or the testbench would only send a worker to fix a file it cannot fix.
         if forced_cause and analysis.get("verdict") == "fail" and analysis.get("likely_cause") != forced_cause:
             analysis["overridden_cause"] = analysis.get("likely_cause")

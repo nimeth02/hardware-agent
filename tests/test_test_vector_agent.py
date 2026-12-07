@@ -33,10 +33,10 @@ class FakeGenerator(TestVectorGenerator):
         self.calls: list[dict] = []
 
     def generate(self, spec, run_dir, skills=None, previous_result=None, validation_issues=None,
-                 attempt=1, attempt_history=None):
+                 attempt=1, attempt_history=None, knowledge=None):
         self.calls.append({"run_dir": run_dir, "skills": dict(skills or {}), "previous": previous_result,
                            "issues": list(validation_issues or []), "attempt": attempt,
-                           "attempt_history": list(attempt_history or [])})
+                           "attempt_history": list(attempt_history or []), "knowledge": knowledge})
         return self.results.pop(0) if len(self.results) > 1 else self.results[0]
 
 
@@ -75,9 +75,10 @@ def fake_validator(results):
     return validate
 
 
-def make_agent(results, validations, decider=None, loader=None, max_iterations=6):
+def make_agent(results, validations, decider=None, loader=None, max_iterations=6, knowledge=None):
     tools = TestVectorAgentTools(generator=FakeGenerator(results), decider=decider or FakeDecider(),
-                                 skill_loader=loader or FakeSkillLoader(), validator=fake_validator(validations))
+                                 skill_loader=loader or FakeSkillLoader(), validator=fake_validator(validations),
+                                 knowledge=knowledge or (lambda state: None))   # never the real knowledge service
     return TestVectorAgent(tools=tools, max_iterations=max_iterations)
 
 
@@ -157,9 +158,121 @@ def test_generator_failure_fails_the_run(tmp_path):
         def generate(self, *a, **k):
             raise RuntimeError("matlab down")
     tools = TestVectorAgentTools(generator=Exploding([GOOD]), decider=FakeDecider(),
-                                 skill_loader=FakeSkillLoader(), validator=fake_validator([CLEAN]))
+                                 skill_loader=FakeSkillLoader(), validator=fake_validator([CLEAN]),
+                                 knowledge=lambda state: None)
     out = TestVectorAgent(tools=tools).run(SPEC, str(tmp_path))
     assert out["status"] == TestVectorStatus.FAILED.value and "matlab down" in out["error"]
+
+
+# ── knowledge service before every write (the same as the RTL and testbench agents) ──
+
+FOUND_FOR_WRITE = [{"kind": "example", "number": None, "title": "timing recovery | gen_test_vectors.m", "pages": None,
+                    "text": "xb = [xb(2:8), x(n)];"}]
+FOUND_FOR_FIX = [{"kind": "known_error", "number": "4.1", "title": "loop never settles", "pages": None,
+                  "text": "Cause. A formula reads the wrong samples."}]
+
+
+def fake_knowledge(asked: list):
+    """Stands in for the knowledge service: one look-up record per write, from
+    the state it is handed (an example for the first write, a known error for a fix)."""
+    def knowledge(state):
+        asked.append(state)
+        fixing = bool((state.get("validation") or {}).get("issues"))
+        return {"question": "Fix the problems" if fixing else "Write the MATLAB golden model", "sent_chars": 900,
+                "found": FOUND_FOR_FIX if fixing else FOUND_FOR_WRITE, "seconds": 5.0, "error": None}
+    return knowledge
+
+
+def test_every_model_write_carries_what_the_knowledge_service_found(tmp_path):
+    asked: list[dict] = []
+    agent = make_agent([BAD, GOOD], [DIRTY, CLEAN], knowledge=fake_knowledge(asked))
+    out = agent.run(SPEC, str(tmp_path))
+    assert out["status"] == TestVectorStatus.COMPLETE.value and out["warnings"] == []
+    first, fix = agent.tools.generator.calls
+    assert first["knowledge"] == "--- EXAMPLE DESIGN: timing recovery | gen_test_vectors.m\nxb = [xb(2:8), x(n)];"
+    assert fix["knowledge"] == "--- KNOWN ERROR: 4.1 loop never settles\nCause. A formula reads the wrong samples."
+    before_write, before_fix = asked                                          # the service is handed the state itself
+    assert before_write["spec"] == SPEC and before_write["result"] is None and before_write["skills"] == SKILLS
+    assert before_fix["result"] == BAD and before_fix["validation"]["issues"] == DIRTY["issues"]
+    assert "knowledge" not in out                                             # kept out of the result the manager reads
+
+
+def test_the_state_keeps_what_was_found_for_the_latest_model_write(tmp_path):
+    from agents.test_vector_agent.state import initial_state
+
+    agent = make_agent([BAD, GOOD], [DIRTY, CLEAN], knowledge=fake_knowledge([]))
+    final = agent.graph.invoke(initial_state(SPEC, str(tmp_path)))
+    assert final["knowledge"]["found"] == FOUND_FOR_FIX and final["knowledge"]["error"] is None
+    untouched = make_agent([GOOD], [CLEAN])                                   # a tool that returns nothing
+    assert untouched.graph.invoke(initial_state(SPEC, str(tmp_path)))["knowledge"] is None
+
+
+def test_each_model_look_up_is_recorded_in_the_run_for_the_ui(tmp_path):
+    from observability.agent_run import observe_run
+    from observability.run_store import AgentRunStore
+
+    store = AgentRunStore(tmp_path / "runs.db")
+    agent = make_agent([BAD, GOOD], [DIRTY, CLEAN], knowledge=fake_knowledge([]))
+    with observe_run("test_vector_agent", {}, store=store) as run:
+        run.set_result(agent.run(SPEC, str(tmp_path)))
+    events = [e for e in store.get_run(run.run_id)["events"] if e["event_type"] == "knowledge"]
+    assert [e["status"] for e in events] == ["ok", "ok"]                      # one per write: the first one, then the fix
+    assert [e["data"] for e in events] == [                                   # stage tells the UI it was the test vectors
+        {"stage": "generate_vectors", "round": 2, "question": "Write the MATLAB golden model", "sent_chars": 900,
+         "found": FOUND_FOR_WRITE, "seconds": 5.0, "error": None},
+        {"stage": "generate_vectors", "round": 3, "question": "Fix the problems", "sent_chars": 900,
+         "found": FOUND_FOR_FIX, "seconds": 5.0, "error": None},
+    ]
+
+
+def test_a_knowledge_failure_is_one_warning_and_the_model_is_still_written(tmp_path):
+    def down(state):
+        return {"question": "Write the MATLAB golden model", "sent_chars": 900, "found": [], "seconds": 2.0,
+                "error": "The knowledge service is not running"}
+
+    other = {**DIRTY, "issues": [{"code": "x", "detail": "other"}]}
+    agent = make_agent([BAD, BAD, GOOD], [DIRTY, other, CLEAN], knowledge=down)
+    out = agent.run(SPEC, str(tmp_path))
+    assert out["status"] == TestVectorStatus.COMPLETE.value
+    assert out["warnings"] == ["knowledge service not used: The knowledge service is not running"]   # said once
+    assert all(not c["knowledge"] for c in agent.tools.generator.calls)
+
+    def crash(state):
+        raise RuntimeError("boom")
+
+    out = make_agent([BAD, GOOD], [DIRTY, CLEAN], knowledge=crash).run(SPEC, str(tmp_path))
+    assert out["status"] == TestVectorStatus.COMPLETE.value
+    assert out["warnings"] == ["knowledge service not used: boom"]
+
+
+def test_the_generator_adds_the_knowledge_text_last_and_only_when_something_was_found():
+    from prompts.library import get_prompt
+
+    block = get_prompt("test_vector/knowledge")
+    first, _ = TestVectorGenerator._prompt(SPEC, "x", SKILLS, None, None, knowledge="EXAMPLE: timing model")
+    fix, payload = TestVectorGenerator._prompt(SPEC, "x", SKILLS, BAD, DIRTY["issues"], knowledge="CAUSE: line 40")
+    bare, _ = TestVectorGenerator._prompt(SPEC, "x", SKILLS, None, None)
+    empty, _ = TestVectorGenerator._prompt(SPEC, "x", SKILLS, BAD, DIRTY["issues"], knowledge="")
+    assert first.endswith(block + "EXAMPLE: timing model")
+    assert fix.endswith(block + "CAUSE: line 40") and get_prompt("test_vector/fix") in fix
+    assert payload["validation_issues"] == DIRTY["issues"]
+    assert block not in bare and block not in empty                           # nothing found: the request is unchanged
+
+
+def test_the_knowledge_request_names_the_matlab_model_and_carries_the_state():
+    from agents.test_vector_agent.state import initial_state
+    from agents.test_vector_agent.test_vector_knowledge import knowledge_request, request_line
+
+    start = initial_state(SPEC, "x")
+    assert request_line(start).startswith("Write the MATLAB golden model (gen_test_vectors.m) that makes the test vectors")
+    fixing = {**start, "result": BAD, "validation": DIRTY, "skills": SKILLS}
+    assert request_line(fixing).startswith("Fix the 1 problem(s) the checks found in the test vectors")
+    again = {**start, "attempt": 2, "attempt_history": EARLIER}
+    assert "again" in request_line(again) and "attempt_history" in request_line(again)
+    sent = knowledge_request(fixing)
+    assert "port_column_missing" in sent and "matlab_golden_model_rules.md" in sent
+    assert "preallocate two matrices" not in sent                             # rule files go by name, not their text
+    assert len(knowledge_request(fixing, limit=300)) == 300                   # cut at the service's size limit
 
 
 def test_iteration_limit_returns_needs_review(tmp_path):
@@ -1288,3 +1401,94 @@ def test_expected_outputs_pinned_at_full_scale_are_rejected(monkeypatch):
                          out_value=lambda k: word(2047 if k % 2 else -2048, 100 + k))
     monkeypatch.setattr(v, "mcp_read_file", lambda run_dir, name: loud.get(name))
     assert "saturated_output" not in [i["code"] for i in v.validate_test_vectors(spec, "x", {})["issues"]]
+
+
+def test_a_model_whose_loop_error_never_shrinks_is_rejected(monkeypatch):
+    """timing_recovery 14:53 (2026-11-30): the model read the wrong samples in
+    the mid-point formula, e was still 2.2 on the last beats and mu wandered;
+    the RTL (the file that passed on 11-25) was blamed three times."""
+    import agents.test_vector_agent.lint.test_vector_validator as v
+    from agents.test_vector_agent.lint.loop_settle_check import loop_not_settled_issue
+
+    def trace(errors):
+        return "beat,cycle,mu8,e,v,acc\n" + "".join(f"{k},{4 * k},123,{e},0,0\n" for k, e in enumerate(errors))
+
+    locked = trace([0.72 * 0.8 ** k for k in range(20)] + [0.03 if k % 2 else -0.02 for k in range(180)])
+    wandering = trace([0.37 if k % 3 else -1.08 for k in range(200)])
+    assert loop_not_settled_issue(locked) is None
+    found = loop_not_settled_issue(wandering)
+    assert found["code"] == "loop_not_settled" and "still 1.08 in the second half of the 200 beats" in found["detail"]
+    # not judged: no trace, no e column, a short trace, an error that is 0 everywhere
+    assert loop_not_settled_issue(None) is None and loop_not_settled_issue("") is None
+    assert loop_not_settled_issue("beat,cycle,mu8\n" + "0,4,1\n" * 200) is None
+    assert loop_not_settled_issue(trace([1.0] * 20)) is None
+    assert loop_not_settled_issue(trace([0.0] * 200)) is None
+
+    # through the validator: the same CSVs pass with the locked trace and are refused with the other
+    spec = {"ports": [{"name": "clk", "direction": "input", "width": "1"},
+                      {"name": "rst", "direction": "input", "width": "1"},
+                      {"name": "count", "direction": "output", "width": "4"}]}
+    files = {"test_vectors_in.csv": "cycle,clk,rst\n0,1,1\n1,1,0\n2,1,0\n",
+             "test_vectors_out.csv": "cycle,count\n0,0\n1,1\n2,2\n", "loop_trace.csv": locked}
+    monkeypatch.setattr(v, "mcp_read_file", lambda run_dir, name: files.get(name))
+    assert v.validate_test_vectors(spec, "x", {})["issues"] == []
+    files["loop_trace.csv"] = wandering
+    assert [i["code"] for i in v.validate_test_vectors(spec, "x", {})["issues"]] == ["loop_not_settled"]
+
+
+def test_a_model_formula_on_the_wrong_samples_is_rejected_before_it_runs():
+    """timing_recovery 14:53 (2026-11-30): the mid-point interpolator had the
+    spec's weights on the wrong samples and one sample twice; the loop never
+    locked and the RTL that passed on 11-25 was blamed three times."""
+    from agents.test_vector_agent.lint.model_equation_check import model_formula_issues, model_formula_reject
+    spec = {"behavior": ["Farrow interpolator: v2 = 0.5*(x[m+2]-x[m+1]-x[m]+x[m-1]); "
+                         "v1 = -0.5*x[m+2]+1.5*x[m+1]-0.5*x[m]-0.5*x[m-1]; v0 = x[m]; y = (v2*mu+v1)*mu+v0."]}
+    head = ("xb = [xb(2:8), x(n)];\n"
+            "xm1 = xb(5); xm = xb(6); xp1 = xb(7); xp2 = xb(8);\n"
+            "xm3 = xb(3); xm2 = xb(4);\n"
+            "v2 = 0.5*(xp2 - xp1 - xm + xm1);            % the symbol: right\n"
+            "v1 = -0.5*xp2 + 1.5*xp1 - 0.5*xm - 0.5*xm1;\n")
+    wrong = head + ("v2m = 0.5*(xm1 - xm - xm2 + xm3);\n"
+                    "v1m = -0.5*xm1 + 1.5*xm2 - 0.5*xm2 - 0.5*xm3;\n")
+    right = head + ("v2m = 0.5*(xm - xm1 - xm2 + xm3);\n"
+                    "v1m = -0.5*xm + 1.5*xm1 - 0.5*xm2 - 0.5*xm3;\n")
+    found = model_formula_issues(spec["behavior"], wrong)
+    assert len(found) == 2
+    assert "line 6: `v2m = 0.5*(xm1 - xm - xm2 + xm3)`" in found[0]
+    assert "v2m = 0.5*xb(3) - 0.5*xb(4) + 0.5*xb(5) - 0.5*xb(6)" in found[0]
+    assert "v1m = - 0.5*xb(3) + 1*xb(4) - 0.5*xb(5)" in found[1]            # xb(4) twice, xb(6) never
+    assert "the weights 0.5, -0.5, -0.5, 0.5" in found[0]
+    assert model_formula_issues(spec["behavior"], right) == []
+    assert model_formula_reject(spec, right) is None
+    assert model_formula_reject(spec, wrong).startswith("the model does not compute the spec's formula")
+
+    # the other ways the passing models write it: a slice read by position, a list indexed by the sample count
+    assert model_formula_issues(spec["behavior"], "v2 = 0.5*(xs(4) - xs(3) - xs(2) + xs(1));\n"
+                                                  "v1m = -0.5*xm(4) + 1.5*xm(3) - 0.5*xm(2) - 0.5*xm(1);\n") == []
+    assert model_formula_issues(spec["behavior"], "v1 = -0.5*x(m+2) + 1.5*x(m+1) - 0.5*x(m) - 0.5*x(m-1);\n") == []
+    assert len(model_formula_issues(spec["behavior"], "v1 = -0.5*x(m+2) + 1.5*x(m) - 0.5*x(m+1) - 0.5*x(m-1);\n")) == 1
+    # a history kept newest FIRST reads the formula the other way round
+    assert model_formula_issues(spec["behavior"], "xb = [x(n), xb(1:7)];\n"
+                                                  "v1 = -0.5*xb(1) + 1.5*xb(2) - 0.5*xb(3) - 0.5*xb(4);\n") == []
+    # kept at twice the value: fine. Not read, so never reported: a function call, another name, no spec formula
+    assert model_formula_issues(spec["behavior"], "v2 = xb(8) - xb(7) - xb(6) + xb(5);\n") == []
+    assert model_formula_issues(spec["behavior"], "v2 = round(0.5*(xb(8) - xb(6)));\nw = xb(1) + xb(5);\n") == []
+    assert model_formula_issues(["Counts up by one."], wrong) == []
+
+
+def test_all_zero_expected_outputs_are_rejected_when_the_spec_states_no_rate(monkeypatch):
+    """timing_recovery 18:30 (2026-11-30): the model pushed a value built from
+    its own history back into the history, so the input never reached it and
+    all 200 expected beats were 0. The spec of that run gave no output rate in
+    words the checker reads, so the rated checks were skipped and the vectors
+    went on to the dry run."""
+    import agents.test_vector_agent.lint.test_vector_validator as v
+    spec = _stream_spec([])                                   # no "one output per N inputs" line
+    assert v.spec_output_rate(spec) is None
+    files = _stream_files(list(range(100, 140)), out_beat_every=2, out_value=lambda k: 0)
+    monkeypatch.setattr(v, "mcp_read_file", lambda run_dir, name: files.get(name))
+    constant = [i for i in v.validate_test_vectors(spec, "x", {})["issues"] if i["code"] == "constant_output"]
+    assert len(constant) == 1 and "0 on ALL 20 expected output beats" in constant[0]["detail"]
+
+    files = _stream_files(list(range(100, 140)), out_beat_every=2, out_value=lambda k: k)   # answers that differ: fine
+    assert v.validate_test_vectors(spec, "x", {})["issues"] == []

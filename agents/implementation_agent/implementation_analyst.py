@@ -11,9 +11,10 @@ import json
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from agents.implementation_agent.state import AGENT_NAME
-from agents.json_utils import extract_json
+from agents.implementation_agent.timing_rule import slow_step_lines, timing_rule
+from agents.utils.json_utils import extract_json
 from observability.callback import ObservabilityCallbackHandler
-from prompts.implementation_agent_prompt import IMPLEMENTATION_AGENT_SYSTEM_PROMPT
+from prompts.library import get_prompt
 from services.llm_client import get_llm
 
 UTIL_KEYS = ("lut_pct", "ff_pct", "bram_pct", "dsp_pct")
@@ -75,7 +76,20 @@ class ImplementationAnalyst:
         }
         handler = ObservabilityCallbackHandler(source=AGENT_NAME)
         response = self.llm.invoke(
-            [SystemMessage(content=IMPLEMENTATION_AGENT_SYSTEM_PROMPT), HumanMessage(content=json.dumps(payload, indent=2))],
+            [SystemMessage(content=get_prompt("implementation/system")), HumanMessage(content=json.dumps(payload, indent=2))],
             config={"callbacks": [handler]},
         )
-        return parse_analysis_response(response.content, batch)
+        return with_timing_rule(parse_analysis_response(response.content, batch), metrics)
+
+
+def with_timing_rule(analysis: dict, metrics: dict | None) -> dict:
+    """The analysis plus what code read from Vivado's report (timing_rule.py):
+    "fixed_rule", the slow steps by name with how to fix them (for the RTL
+    worker), and one line per slow step added to "failures" (for the person
+    reading the run report). Unchanged when timing is met, when the report
+    names no slow step, or when the verdict is a pass."""
+    rule = timing_rule(metrics)
+    if not rule or analysis.get("verdict") == "pass":
+        return analysis
+    failures = [f for f in analysis.get("failures") or [] if isinstance(f, str)]
+    return {**analysis, "failures": [*failures, *slow_step_lines(metrics)], "fixed_rule": rule}

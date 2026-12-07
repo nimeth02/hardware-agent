@@ -5,6 +5,8 @@
 #   decider_input_dto(state)  what TestVectorDecider (the LLM that picks the
 #                             next action) decides from: a compact picture of
 #                             the run, never the script or the CSVs.
+#   knowledge_input_dto(state)  what the knowledge service is given before
+#                             every write: the state, without the rule files' text.
 #   agent_result_dto(state)   what the caller gets back from
 #                             run_test_vector_generation (the orchestrator,
 #                             the API, the tests).
@@ -24,6 +26,30 @@ def decider_input_dto(state: TestVectorAgentState) -> dict:
         "validation": state.get("validation"),
         "iteration": state.get("iteration", 0),
         "max_iterations": MAX_ITERATIONS,
+    }
+
+
+def knowledge_input_dto(state: TestVectorAgentState) -> dict:
+    """The state as the knowledge service gets it before every generate_vectors
+    (the same as the RTL agent's, agents/rtl_agent/dto.py).
+
+    Every field that says something about the job, most important first: the
+    text is cut at the service's size limit, so what comes last is what is
+    lost. The rule files go by name only (the generator has their text).
+    Left out as they never differ at this point or repeat another field:
+    skills_loaded, validation_signature, status, last_action, error, knowledge."""
+    return {
+        "spec": state.get("spec"),
+        "validation": state.get("validation"),          # problems found in the last test vectors; None before the first write
+        "result": state.get("result"),                  # the generator's summary of the last model; None before the first write
+        "requirement_id": state.get("requirement_id"),
+        "attempt": state.get("attempt", 1),
+        "iteration": state.get("iteration", 0),
+        "stall_count": state.get("stall_count", 0),
+        "decision_reason": state.get("decision_reason"),
+        "warnings": state.get("warnings", []),
+        "skill_names": list((state.get("skills") or {}).keys()),
+        "attempt_history": state.get("attempt_history") or [],
     }
 
 

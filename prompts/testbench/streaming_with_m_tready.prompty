@@ -1,0 +1,16 @@
+---
+name: testbench/streaming_with_m_tready
+description: One WIRES line of testbench/streaming_hint, used when the spec has an m_axis_tready wire.
+metadata:
+  version: 1
+  used_by: agents/testbench_agent/testbench_generator.py
+template:
+  format:
+    kind: jinja2
+  parser:
+    kind: prompty
+---
+- This spec HAS an m_axis_tready port (an input, so a column of the inputs
+  file): make the "WITH AN m_axis_tready PORT" changes listed under the
+  example; the guard in next_edge becomes
+  `if dut_m_axis_tvalid = '1' and dut_m_axis_tready = '1' then`.

@@ -15,7 +15,7 @@
 
 from __future__ import annotations
 
-from prompts.rtl_agent_prompt import RTL_RETRY_ADDENDUM, RTL_REVISE_ADDENDUM
+from prompts.library import get_prompt
 
 
 def has_feedback(attempt: int, attempt_history: list[dict] | None) -> bool:
@@ -28,13 +28,13 @@ def has_feedback(attempt: int, attempt_history: list[dict] | None) -> bool:
 def feedback_rules(attempt: int) -> str:
     """The extra rules text for the system prompt when there is feedback:
     which attempt this is and how to read the attempt_history."""
-    return RTL_RETRY_ADDENDUM.replace("{ATTEMPT}", str(attempt))
+    return get_prompt("rtl/retry", ATTEMPT=attempt)
 
 
 def revise_rules() -> str:
     """The extra rules text when the previous call's design is handed over too:
     revise that design in place instead of writing a new one from the spec."""
-    return RTL_REVISE_ADDENDUM
+    return get_prompt("rtl/revise")
 
 
 def feedback_inputs(attempt_history: list[dict], starting_rtl: dict | None = None) -> dict:

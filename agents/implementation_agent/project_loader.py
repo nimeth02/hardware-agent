@@ -10,7 +10,7 @@ from pathlib import Path
 
 from langchain_mcp_adapters.tools import load_mcp_tools
 
-from agents.mcp_utils import run_sync, text
+from agents.utils.mcp_utils import run_sync, text
 from services.mcp_client import get_mcp_client
 
 _ENTITY_RE = re.compile(r"\bentity\s+(\w+)\s+is", re.IGNORECASE)

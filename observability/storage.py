@@ -11,17 +11,23 @@ import time
 import uuid
 from pathlib import Path
 
+from observability.run_store import connect, never_stops_the_run
+
 DB_PATH = Path(__file__).resolve().parent / "traces.db"
 
 
-def _connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
+def _connect():
+    """Opens with a 30 s wait and always closes, also after a failed save
+    (see run_store.connect)."""
+    return connect(DB_PATH)
 
 
 def init_db() -> None:
-    conn = _connect()
+    with _connect() as conn:
+        _create_tables(conn)
+
+
+def _create_tables(conn: sqlite3.Connection) -> None:
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS traces (
@@ -50,16 +56,20 @@ def init_db() -> None:
         )
         """
     )
-    conn.commit()
-    conn.close()
 
 
 init_db()
 
 
+@never_stops_the_run
 def save_trace(trace: dict) -> str:
     trace_id = str(uuid.uuid4())
-    conn = _connect()
+    with _connect() as conn:
+        _insert_trace(conn, trace_id, trace)
+    return trace_id
+
+
+def _insert_trace(conn: sqlite3.Connection, trace_id: str, trace: dict) -> None:
     conn.execute(
         """
         INSERT INTO traces
@@ -78,9 +88,6 @@ def save_trace(trace: dict) -> str:
             trace.get("error"),
         ),
     )
-    conn.commit()
-    conn.close()
-    return trace_id
 
 
 def _row_to_dict(row: sqlite3.Row) -> dict:
@@ -91,23 +98,26 @@ def _row_to_dict(row: sqlite3.Row) -> dict:
 
 
 def list_traces(limit: int = 100) -> list[dict]:
-    conn = _connect()
-    rows = conn.execute(
-        "SELECT * FROM traces ORDER BY created_at DESC LIMIT ?", (limit,)
-    ).fetchall()
-    conn.close()
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM traces ORDER BY created_at DESC LIMIT ?", (limit,)
+        ).fetchall()
     return [_row_to_dict(r) for r in rows]
 
 
 def get_trace(trace_id: str) -> dict | None:
-    conn = _connect()
-    row = conn.execute("SELECT * FROM traces WHERE id = ?", (trace_id,)).fetchone()
-    conn.close()
+    with _connect() as conn:
+        row = conn.execute("SELECT * FROM traces WHERE id = ?", (trace_id,)).fetchone()
     return _row_to_dict(row) if row else None
 
 
+@never_stops_the_run
 def save_steps(steps: list[dict]) -> None:
-    conn = _connect()
+    with _connect() as conn:
+        _insert_steps(conn, steps)
+
+
+def _insert_steps(conn: sqlite3.Connection, steps: list[dict]) -> None:
     conn.executemany(
         """
         INSERT INTO steps (id, run_id, step, status, started_at, duration_ms, error)
@@ -126,14 +136,11 @@ def save_steps(steps: list[dict]) -> None:
             for s in steps
         ],
     )
-    conn.commit()
-    conn.close()
 
 
 def list_steps(run_id: str) -> list[dict]:
-    conn = _connect()
-    rows = conn.execute(
-        "SELECT * FROM steps WHERE run_id = ? ORDER BY started_at", (run_id,)
-    ).fetchall()
-    conn.close()
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM steps WHERE run_id = ? ORDER BY started_at", (run_id,)
+        ).fetchall()
     return [dict(r) for r in rows]

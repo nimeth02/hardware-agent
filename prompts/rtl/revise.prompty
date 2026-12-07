@@ -1,0 +1,26 @@
+---
+name: rtl/revise
+description: 'Added on a retry when the previous attempt''s RTL is handed over too: revise that RTL, do not write a new one.'
+metadata:
+  version: 1
+  used_by: agents/rtl_agent/orchestrator_feedback.py
+template:
+  format:
+    kind: jinja2
+  parser:
+    kind: prompty
+---
+
+
+The user message also carries "previous_code": the RTL your previous
+attempt delivered. It compiled and passed lint; it failed only on what
+"attempt_history" reports (usually a "downstream" simulation or
+implementation failure). REVISE that code, do not start again:
+- Edit "previous_code" in place and return the SAME file with only the
+  parts the reported failures need changed. Keep every entity, port,
+  signal name and every piece of logic that was not reported as wrong.
+- Trace each reported failure to the lines that cause it and change those;
+  do not rewrite working logic in a new style, that only adds new mistakes.
+- Keep the design-rule skills satisfied in the parts you touch.
+- If a failure cannot be fixed without changing the structure of one
+  process or pipeline stage, change that one part and say so in "notes".

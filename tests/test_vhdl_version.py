@@ -1,4 +1,4 @@
-"""agents/vhdl_version.py — the single decision point for the VHDL edition.
+"""agents/utils/vhdl_version.py — the single decision point for the VHDL edition.
 No LLM, no MCP: pure functions, plus the two places that consume them
 (RTL linter static checks, RTL generator prompt/spec preparation)."""
 
@@ -10,7 +10,7 @@ from agents.rtl_agent.rtl_generator import RTLGenerator
 from agents.rtl_agent.lint.rtl_linter import _forbidden_constructs
 from agents.spec_analyser_agent.spec_evaluator import evaluate_spec
 from agents.spec_analyser_agent.spec_generator import parse_spec_response
-from agents.vhdl_version import (
+from agents.utils.vhdl_version import (
     DEFAULT_VERSION, VHDL_93, VHDL_2008, design_rules_skill, detect_version_in_text,
     normalize_version, prepare_spec_for_rtl, resolve_vhdl_version, select_design_skills,
     skill_matches_version, with_vhdl_version, xvhdl_std,

@@ -8,8 +8,8 @@ import re
 
 from langchain_mcp_adapters.tools import load_mcp_tools
 
-from agents.mcp_utils import mcp_run_xvhdl, run_sync, tool_json
-from agents.vhdl_version import resolve_vhdl_version, xvhdl_std
+from agents.utils.mcp_utils import mcp_run_xvhdl, run_sync, tool_json
+from agents.utils.vhdl_version import resolve_vhdl_version, xvhdl_std
 from services.mcp_client import get_mcp_client
 
 _SIM_TIME_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([a-zA-Z]+)\s*$")
@@ -18,7 +18,7 @@ _ERROR_LINE_RE = re.compile(r"^ERROR:", re.MULTILINE)
 
 def design_std(project: dict) -> str:
     """The VHDL edition the project's design files were written in, read
-    from its spec.json (agents/vhdl_version.py decides the default)."""
+    from its spec.json (agents/utils/vhdl_version.py decides the default)."""
     return xvhdl_std(resolve_vhdl_version(project.get("spec")))
 
 
@@ -79,7 +79,10 @@ _TO_NS = {"ps": 1e-3, "ns": 1.0, "us": 1e3, "ms": 1e6}
 _CLK_PERIOD_RE = re.compile(r"constant\s+\w*(?:clk|clock)\w*period\w*\s*:\s*time\s*:=\s*(\d+(?:\.\d+)?)\s*(ps|ns|us|ms)\b", re.I)
 DEFAULT_CLK_PERIOD_NS = 10.0          # 100 MHz when neither the testbench nor the spec says
 SIM_TIME_MARGIN = 1.2                 # room for the pipeline to drain and the testbench to finish
-SIM_TIME_EXTRA_CYCLES = 100
+# 100 clocks + the testbench's DRAIN_LIMIT (skills/TESTBENCH, 2026-12-02): after
+# its last row the testbench waits up to 1000 edges for the expected beats that
+# have not come; a run cut before that ends without its result marker.
+SIM_TIME_EXTRA_CYCLES = 1100
 
 
 def _clk_period_ns(project: dict) -> float:

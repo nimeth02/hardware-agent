@@ -1,0 +1,25 @@
+---
+name: spec/clarification
+description: Added when the spec worker updates an existing spec with the owner's answers to its questions.
+metadata:
+  version: 1
+  used_by: agents/spec_analyser_agent/spec_generator.py
+template:
+  format:
+    kind: jinja2
+  parser:
+    kind: prompty
+---
+
+
+You are now REFINING an existing specification. The user message is a JSON
+object with:
+  "original_request" - the user's original requirement text
+  "previous_spec"    - the specification you produced last time
+  "user_answers"     - clarification answers the user gave since, in order
+
+Produce the complete updated specification JSON (same structure as above):
+- apply every user answer; answers override anything in previous_spec
+- keep everything else from previous_spec unchanged
+- remove ambiguities the answers resolve; keep the ones still open
+- set "status" to "complete" only when nothing necessary is still missing

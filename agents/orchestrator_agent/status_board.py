@@ -14,6 +14,7 @@ import json
 from langchain.agents.middleware import ModelRequest, before_model, dynamic_prompt
 from langchain_core.messages import AIMessage, ToolMessage
 
+from agents.orchestrator_agent.passed import is_passing_rtl, proven
 from agents.orchestrator_agent.state import MAX_ITERATIONS, PRODUCES, OrchestratorState, Stage
 
 
@@ -54,15 +55,33 @@ def status_board(state: dict) -> str:
     if not_run:
         lines.append("  not run yet: " + ", ".join(not_run))
     lines.append("  ready for the next tools: " + (", ".join(ready) or "nothing yet"))
+    if state.get("passed"):
+        lines.append("  " + passed_line(state))
     return "\n".join(lines)
 
 
+def passed_line(state: dict) -> str:
+    """One board line once a simulation has passed: what is proven, and whether
+    the current RTL is the one that passed (passed.py keeps the set)."""
+    proven_now = [name for stage, name in ((Stage.GENERATE_TESTBENCH, "testbench"), (Stage.GENERATE_TEST_VECTORS, "test vectors"))
+                  if proven(state, stage)]
+    line = "a simulation has PASSED in this run"
+    if proven_now:
+        line += f"; proven and kept: {', '.join(proven_now)} (re-making them answers BLOCKED)"
+    if is_passing_rtl(state):
+        return line + "; the current RTL is the one that passed"
+    return line + "; the current RTL is NOT the one that passed (write_project and simulate it before implement)"
+
+
 def is_done(state: dict) -> bool:
-    """The finish rule: simulate and implement both reported verdict "pass"."""
+    """The finish rule: simulate and implement both reported verdict "pass",
+    and the pass belongs to the current RTL: once a passing set is kept
+    (passed.py), an RTL changed since that pass has to be simulated again."""
     def verdict(answer: dict | None) -> str | None:
         answer = answer or {}
         return answer.get("verdict") or (answer.get("analysis") or {}).get("verdict")
-    return verdict(state.get("simulation")) == "pass" and verdict(state.get("implementation")) == "pass"
+    both = verdict(state.get("simulation")) == "pass" and verdict(state.get("implementation")) == "pass"
+    return both and (not state.get("passed") or is_passing_rtl(state))
 
 
 @before_model(state_schema=OrchestratorState, can_jump_to=["end"])

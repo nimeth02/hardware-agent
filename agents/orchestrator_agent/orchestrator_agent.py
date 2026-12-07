@@ -15,7 +15,9 @@ from __future__ import annotations
 from langchain.agents import create_agent
 from langchain_core.messages import HumanMessage
 
-from agents.json_utils import extract_json
+from agents.utils.json_utils import extract_json
+from agents.orchestrator_agent.empty_reply import ask_again_when_empty
+from agents.orchestrator_agent.passed import restore_at_end
 from agents.orchestrator_agent.requirement_id import new_requirement_id
 from agents.orchestrator_agent.state import AGENT_NAME, MAX_ITERATIONS, PRODUCES, OrchestratorState, initial_state
 from agents.orchestrator_agent.status_board import finish_when_done, with_status_board
@@ -23,7 +25,7 @@ from agents.orchestrator_agent.stop_reason import stop_reason
 from agents.orchestrator_agent.tools import make_tools
 from agents.orchestrator_agent.tracing import log_state, snapshot
 from observability.callback import ObservabilityCallbackHandler
-from prompts.orchestrator_prompt import ORCHESTRATOR_SYSTEM_PROMPT
+from prompts.library import get_prompt
 from services.llm_client import get_llm
 
 FINAL_STATUSES = ("COMPLETE", "NEEDS_REVIEW", "FAILED")
@@ -33,9 +35,11 @@ def build_manager():
     """Job 1: create the manager AI with its helpers (the other agents) attached
     and the run's state as its notebook: the tools read from it and record into it.
     Before every LLM call the finish rule may end the run; otherwise the rules
-    get the current status board appended."""
+    get the current status board appended. An empty reply (no text, no helper
+    call) is asked again up to 2 times (empty_reply.py)."""
     return create_agent(get_llm(), make_tools(),
-                        middleware=[with_status_board(ORCHESTRATOR_SYSTEM_PROMPT), finish_when_done],
+                        middleware=[with_status_board(get_prompt("orchestrator/system")), finish_when_done,
+                                    ask_again_when_empty],
                         state_schema=OrchestratorState)
 
 
@@ -83,6 +87,11 @@ def run_orchestration(requirement_text: str) -> dict:
     final, state, error = {}, {}, None
     try:
         final, state = ask_manager(build_manager(), requirement_text, requirement_id)
+        # never end holding an RTL that did not pass a simulation when one that passed exists (passed.py)
+        restored = restore_at_end(state)
+        if restored is not state:
+            log_state("restore_at_end", snapshot(state), snapshot(restored))   # the run report reads the logged state
+        state = restored
     except Exception as e:
         error = f"orchestration failed: {e}"
     return make_report(final, requirement_id, state, error)

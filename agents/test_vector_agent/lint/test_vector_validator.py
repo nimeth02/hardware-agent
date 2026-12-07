@@ -17,7 +17,8 @@ import io
 import re
 from pathlib import Path
 
-from agents.mcp_utils import mcp_read_file
+from agents.utils.mcp_utils import mcp_read_file
+from agents.test_vector_agent.lint.loop_settle_check import LOOP_TRACE_CSV, loop_not_settled_issue
 from agents.test_vector_agent.lint.output_range_check import saturated_output_issue
 
 INPUT_CSV = "test_vectors_in.csv"
@@ -223,6 +224,22 @@ def _value_sanity_checks(spec: dict, in_header: list[str], in_rows: list[list[st
               f"tests nothing in a closed loop (the error e stays 0 between the few transitions). Draw the symbols "
               f"at random (randi) so every symbol can differ from the previous one.")
 
+    # Every expected beat the same number, zero included, while the input varies: the test proves
+    # nothing. Asked for EVERY streaming design, whether or not the spec states an output rate
+    # (timing_recovery 2026-11-30 18:30: the model never put the input into its sample history, all
+    # 200 expected beats were 0, and this spec's wording gave no rate, so nothing below was asked).
+    all_same = len(out_values) >= _MIN_BEATS_TO_JUDGE and len(set(out_values)) == 1 and in_share < in_beats
+    if all_same:
+        issue("constant_output",
+              f"m_axis_tdata is {out_values[0] or 0} on ALL {len(out_values)} expected output beats while "
+              f"s_axis_tdata takes {len(set(in_values))} different values. A test whose every answer is the same "
+              f"number proves nothing: an RTL that never computes anything passes it. The model's result does not "
+              f"depend on its input. Follow one input sample through the script by hand: it must be the value that "
+              f"is pushed into the sample history (not a value built from the history itself), most input samples "
+              f"must be non-zero. Upsample first, then filter. The value written to the CSV must be the one "
+              f"the formulas produced. Then look at the printed CSV: the expected values must differ from beat to "
+              f"beat.")
+
     if rate is None:
         if out_beats == 0:
             issue("no_output_beats",
@@ -230,7 +247,7 @@ def _value_sanity_checks(spec: dict, in_header: list[str], in_rows: list[list[st
                   f"The golden model must write at least one expected output beat.")
         return
 
-    if len(out_values) >= _MIN_BEATS_TO_JUDGE:
+    if len(out_values) >= _MIN_BEATS_TO_JUDGE and not all_same:
         out_value, out_share = _dominant(out_values)
         if out_share >= _NEARLY_CONSTANT_SHARE * len(out_values) and out_value not in ("0", ""):
             issue("constant_output",
@@ -239,17 +256,6 @@ def _value_sanity_checks(spec: dict, in_header: list[str], in_rows: list[list[st
                   f"(use random symbols) or the loop blew up and repeats one value. Run the whole loop on real "
                   f"values (code / 2^fraction_bits), add assert(abs(v) < 1/N, ...) at every strobe, and check the "
                   f"printed CSV before finishing.")
-        elif out_share == len(out_values) and in_share < in_beats:
-            # every beat the same number, zero included, while the input varies: the test proves nothing
-            # (timing_recovery 2026-11-06 18:47: 99 expected beats, all 0; the warm-up exemption above let it through)
-            issue("constant_output",
-                  f"m_axis_tdata is {out_value or 0} on ALL {len(out_values)} expected output beats while s_axis_tdata "
-                  f"takes {len(set(in_values))} different values. A test whose every answer is the same number proves "
-                  f"nothing: an RTL that never computes anything passes it. In the 2026-11-06 18:47 run the pulse "
-                  f"filter was applied to the symbols BEFORE the x4 upsample, so 3 of every 4 input samples were "
-                  f"exactly 0 and every strobe, with mu = 0, read a zero sample. Upsample first, then filter "
-                  f"(conv(upsampled, h)), check that most input samples are non-zero, and look at the printed CSV: "
-                  f"the expected values must differ from beat to beat.")
 
     run = _longest_run(beat_flags)
     if run >= max(4, 2 * rate):
@@ -323,6 +329,9 @@ def validate_test_vectors(spec: dict, run_dir: str, result: dict) -> dict:
         saturated = saturated_output_issue(spec, spec_output_rate(spec), in_header, in_rows, out_header, out_rows)
         if saturated:                               # expected outputs pinned at full scale (output_range_check.py)
             issue(saturated["code"], saturated["detail"])
+        unsettled = loop_not_settled_issue(mcp_read_file(run_dir, LOOP_TRACE_CSV))
+        if unsettled:                               # the model's own loop never locked (loop_settle_check.py)
+            issue(unsettled["code"], unsettled["detail"])
 
     return {
         "csv": {"inputs": str(Path(run_dir) / in_name) if in_header else None,

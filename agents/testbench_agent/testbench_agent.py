@@ -8,6 +8,9 @@
 #
 #   START -> decide -+- load_skills ------------------------------+
 #                    +- generate_testbench -> lint_testbench ------+-> decide ...
+#                    |    (every write, the first one and every fix, first
+#                    |     hands the state to the knowledge service; what it
+#                    |     finds is kept in the state and sent to the generator)
 #                    +- lint_testbench -----------------------------+
 #                    +- finalize_testbench -> END (COMPLETE)
 #                    +- limit / fixes not converging -> END (NEEDS_REVIEW | FAILED)
@@ -29,7 +32,15 @@ from agents.testbench_agent.state import (
     MAX_ITERATIONS, MAX_STALLED_FIXES, Action, TestbenchAgentState, TestbenchStatus, initial_state,
 )
 from agents.testbench_agent.testbench_guard import guard
+from agents.testbench_agent.testbench_knowledge import knowledge_text
 from agents.testbench_agent.tools import TestbenchAgentTools
+from observability.agent_run import EventType, emit_event
+
+# What the result says when the compiler could not run. The testbench may still
+# end COMPLETE on the text checks alone, but never silently (run 964f9ce2,
+# 2026-11-25: Vivado could not be loaded and the testbench was reported COMPLETE).
+NOT_COMPILED = ("Testbench NOT compiled: Vivado could not be run on this server, so xvhdl was skipped. "
+                "Only the text checks were done.")
 
 
 class TestbenchAgent:
@@ -69,16 +80,39 @@ class TestbenchAgent:
                     "warnings": [*state.get("warnings", []), f"skills not loaded: {e}"]}
         return {"skills": skills, "skills_loaded": True}
 
+    def _look_up(self, state: TestbenchAgentState) -> tuple[dict | None, list[str]]:
+        """Before every write (the first one and every fix): hand the state
+        to the knowledge service, as the RTL agent does. Returns (the look-up
+        record, the run's warnings). The service helps a write but its absence
+        must not stop the run. Every look-up is recorded as a run event, so
+        the UI can show what came from the knowledge service; `round` is the
+        planner's iteration that chose this write."""
+        warnings = state.get("warnings", [])
+        try:
+            looked_up = self.tools.knowledge(state)
+        except Exception as e:
+            looked_up = {"question": None, "found": [], "seconds": None, "error": str(e)}
+        if not looked_up:
+            return None, warnings
+        emit_event(EventType.KNOWLEDGE, "error" if looked_up.get("error") else "ok",
+                   {"stage": Action.GENERATE_TESTBENCH.value, "round": state.get("iteration", 0), **looked_up})
+        if looked_up.get("error"):
+            note = f"knowledge service not used: {looked_up['error']}"
+            warnings = warnings if note in warnings else [*warnings, note]
+        return looked_up, warnings
+
     def generate_node(self, state: TestbenchAgentState) -> dict:
         lint_issues = (state.get("lint") or {}).get("issues") or []
+        looked_up, warnings = self._look_up(state)
         try:
             testbench = self.tools.generator.generate(
                 state["spec"], state["rtl"], state.get("skills"), state.get("testbench"), lint_issues,
                 attempt=state.get("attempt", 1), attempt_history=state.get("attempt_history"),
-                starting_testbench=state.get("previous_testbench"))
+                starting_testbench=state.get("previous_testbench"),
+                knowledge=knowledge_text((looked_up or {}).get("found")))
         except Exception as e:  # LLM/transport failure: end the run, don't crash the caller
             return {"status": TestbenchStatus.FAILED.value, "error": f"testbench generation failed: {e}"}
-        return {"testbench": testbench, "lint": None, "error": None}
+        return {"testbench": testbench, "lint": None, "error": None, "warnings": warnings, "knowledge": looked_up}
 
     def lint_node(self, state: TestbenchAgentState) -> dict:
         try:
@@ -88,10 +122,15 @@ class TestbenchAgent:
         issues = lint.get("issues") or []
         signature = "|".join(f"{i.get('code')}:{i.get('detail')}" for i in issues)
         stalled = bool(issues) and signature == state.get("lint_signature")
+        # the compiler did not run on this file: the result says so (a later round that compiles drops the note)
+        warnings = [w for w in state.get("warnings", []) if w != NOT_COMPILED]
+        if "compiler" in lint and lint["compiler"] is None and (state.get("testbench") or {}).get("code"):
+            warnings.append(NOT_COMPILED)
         return {
             "lint": lint,
             "lint_signature": signature,
             "stall_count": state.get("stall_count", 0) + 1 if stalled else 0,
+            "warnings": warnings,
         }
 
     def finalize_node(self, state: TestbenchAgentState) -> dict:

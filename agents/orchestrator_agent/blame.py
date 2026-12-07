@@ -81,6 +81,10 @@ def downstream_note(by: Stage, analysis: dict) -> dict:
             "summary": analysis.get("summary"), "suggested_fix": analysis.get("suggested_fix")}
     if analysis.get("fixed_rule"):
         note["fixed_rule"] = analysis["fixed_rule"]
+    if analysis.get("passed_simulation"):
+        # a layout failure of an RTL that passed its simulation (passed.after_implementation):
+        # the RTL worker is told its answers are right and only the timing may change
+        note["passed_simulation"] = analysis["passed_simulation"]
     check = analysis.get("python_check")
     if isinstance(check, dict) and check.get("status") == "ok":
         note["python_check"] = {"code": str(check.get("code") or "")[:3000], "stdout": str(check.get("stdout") or "")[:3000]}
@@ -95,6 +99,15 @@ def downstream_note(by: Stage, analysis: dict) -> dict:
         # sees WHERE the two part ways instead of guessing from the output pins
         note["inside_values"] = analysis["inside_values"]
     return note
+
+
+def is_regression(analysis: dict | None) -> bool:
+    """True for a failed simulation that passed.after_simulation read as a
+    regression: the same testbench and test vectors PASSED with the RTL before
+    this one. They are proven, so nobody is asked for a second opinion however
+    often the RTL has been blamed (run 7f20d7b7, 2026-12-03: after the RTL's
+    third blame both were re-made, 8 minutes, although both had just passed)."""
+    return bool((analysis or {}).get("regression"))
 
 
 def times_blamed(stages: dict, stage: Stage) -> int:
@@ -120,6 +133,8 @@ def second_opinion(stages: dict, analysis: dict | None) -> str | None:
     blamed MAX_RETRIES_PER_STAGE times."""
     blamed = blamed_stage(analysis)
     if not blamed or blamed not in SECOND_OPINION or times_blamed(stages, blamed) < MAX_RETRIES_PER_STAGE:
+        return None
+    if is_regression(analysis):
         return None
     others = [s.value for s in SECOND_OPINION[blamed] if stages.get(s.value, {}).get("attempt_history")]
     if not others:
@@ -155,7 +170,7 @@ def apply_blame(stages: dict, by: Stage, analysis: dict | None) -> dict:
         return stages
     times = times_blamed(stages, blamed)
     updated = add_note(stages, blamed, downstream_note(by, analysis))
-    if updated is stages or times < MAX_RETRIES_PER_STAGE:
+    if updated is stages or times < MAX_RETRIES_PER_STAGE or is_regression(analysis):
         return updated
     for other in SECOND_OPINION.get(blamed, ()):
         updated = add_note(updated, other, second_opinion_note(by, blamed, times + 1, other, analysis))

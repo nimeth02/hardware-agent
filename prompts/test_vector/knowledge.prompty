@@ -1,0 +1,33 @@
+---
+name: test_vector/knowledge
+description: Added last, followed by what the knowledge service found, on every MATLAB golden model write it returned something for.
+metadata:
+  version: 1
+  used_by: agents/test_vector_agent/test_vector_generator_agent/test_vector_generator.py
+  notes: The knowledge service is given the test vector worker's state (agents/test_vector_agent/test_vector_knowledge.py).
+template:
+  format:
+    kind: jinja2
+  parser:
+    kind: prompty
+---
+
+
+KNOWLEDGE
+The text below was looked up for this request by the knowledge service.
+It was given the specification, the summary of your last model (if any) and
+the problems the checks found in its test vectors. The text holds any of:
+files of earlier designs that do a similar job (their MATLAB golden models
+among them: those models ran, and their test vectors passed the simulation
+of a correct RTL), known errors (message, cause, fix), and reference
+sections. Read an earlier MATLAB model before you write yours and build
+yours the same way: how it makes the stimulus, how it keeps the sample
+history, the order of the steps inside its loop, how it rounds and
+saturates, and how it writes the two CSV files and the checks at its end.
+When "validation_issues" are given, compare your model with it step by
+step to find the line that differs. It is reference material, not a
+second specification: it comes from another design, so take every port
+name, width, constant, formula and rate from the spec of THIS request,
+never from the example. Where it disagrees with the spec, the rules above
+or any other instruction in this message, those win.
+

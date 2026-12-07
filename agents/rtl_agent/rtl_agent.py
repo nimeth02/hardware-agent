@@ -3,6 +3,9 @@
 #
 #   START -> decide -+- load_skills ------------------------+
 #                    +- generate_rtl -> lint_rtl -----------+-> decide ...
+#                    |    (every write, the first one and every fix, first
+#                    |     hands the state to the knowledge service; what it
+#                    |     finds is kept in the state and sent to the generator)
 #                    +- lint_rtl ---------------------------+
 #                    +- finalize_rtl -> END (COMPLETE)
 #                    +- limit / fixes not converging -> END (NEEDS_REVIEW | FAILED)
@@ -19,13 +22,22 @@ import threading
 from langgraph.graph import END, START, StateGraph
 
 from agents.rtl_agent.rtl_guard import guard
+from agents.rtl_agent.rtl_knowledge import knowledge_text
 from agents.rtl_agent.lint.rtl_linter import unchanged_on_retry_issue
 from agents.rtl_agent.state import (
     MAX_ITERATIONS, MAX_STALLED_FIXES, Action, RTLAgentState, RTLStatus, initial_state,
 )
 from agents.rtl_agent.dto import agent_result_dto, decider_input_dto
 from agents.rtl_agent.tools import RTLAgentTools
-from agents.vhdl_version import resolve_vhdl_version, skill_matches_version
+from agents.utils.vhdl_version import resolve_vhdl_version, skill_matches_version
+from observability.agent_run import EventType, emit_event
+
+# What the result says when the compiler could not run. The RTL may still end
+# COMPLETE on the text checks alone, but never silently. Run 964f9ce2
+# (2026-11-25): the server could not load Vivado, every run_xvhdl failed in
+# 13 ms, and the RTL was reported COMPLETE with nothing saying it was never compiled.
+NOT_COMPILED = ("RTL NOT compiled: Vivado could not be run on this server, so xvhdl, xelab and the dry run "
+                "were skipped. Only the text checks were done.")
 
 
 class RTLAgent:
@@ -75,16 +87,39 @@ class RTLAgent:
                     "warnings": [*state.get("warnings", []), f"worked example not loaded: {e}"]}
         return {"skills": skills, "skills_loaded": True}
 
+    def _look_up(self, state: RTLAgentState) -> tuple[dict | None, list[str]]:
+        """Before every write (the first one and every fix): hand the state
+        to the knowledge service. Returns (the look-up record, the run's
+        warnings). The service helps a write but its absence must not stop the
+        run. Every look-up is recorded as a run event, so the UI can show
+        what came from the knowledge service; `round` is the planner's
+        iteration that chose this write."""
+        warnings = state.get("warnings", [])
+        try:
+            looked_up = self.tools.knowledge(state)
+        except Exception as e:
+            looked_up = {"question": None, "found": [], "seconds": None, "error": str(e)}
+        if not looked_up:
+            return None, warnings
+        emit_event(EventType.KNOWLEDGE, "error" if looked_up.get("error") else "ok",
+                   {"stage": Action.GENERATE_RTL.value, "round": state.get("iteration", 0), **looked_up})
+        if looked_up.get("error"):
+            note = f"knowledge service not used: {looked_up['error']}"
+            warnings = warnings if note in warnings else [*warnings, note]
+        return looked_up, warnings
+
     def generate_node(self, state: RTLAgentState) -> dict:
         lint_issues = (state.get("lint") or {}).get("issues") or []
+        looked_up, warnings = self._look_up(state)
         try:
             rtl = self.tools.generator.generate(state["spec"], state.get("skills"), state.get("rtl"), lint_issues,
                                                 attempt=state.get("attempt", 1),
                                                 attempt_history=state.get("attempt_history"),
-                                                starting_rtl=state.get("previous_rtl"))
+                                                starting_rtl=state.get("previous_rtl"),
+                                                knowledge=knowledge_text((looked_up or {}).get("found")))
         except Exception as e:  # LLM/transport failure: end the run, don't crash the caller
             return {"status": RTLStatus.FAILED.value, "error": f"RTL generation failed: {e}"}
-        return {"rtl": rtl, "lint": None, "error": None}
+        return {"rtl": rtl, "lint": None, "error": None, "warnings": warnings, "knowledge": looked_up}
 
     def lint_node(self, state: RTLAgentState) -> dict:
         try:
@@ -99,10 +134,15 @@ class RTLAgent:
             issues = lint["issues"]
         signature = "|".join(f"{i.get('code')}:{i.get('detail')}" for i in issues)
         stalled = bool(issues) and signature == state.get("lint_signature")
+        # the compiler did not run on this file: the result says so (a later round that compiles drops the note)
+        warnings = [w for w in state.get("warnings", []) if w != NOT_COMPILED]
+        if "compiler" in lint and lint["compiler"] is None and (state.get("rtl") or {}).get("code"):
+            warnings.append(NOT_COMPILED)
         return {
             "lint": lint,
             "lint_signature": signature,
             "stall_count": state.get("stall_count", 0) + 1 if stalled else 0,
+            "warnings": warnings,
         }
 
     def finalize_node(self, state: RTLAgentState) -> dict:
@@ -167,17 +207,3 @@ def run_rtl_generation(spec: dict, requirement_id: str | None = None, attempt: i
     """Returns {"status", "requirement_id", "attempt", "rtl", "lint", "skills_used", "iteration",
     "decision_reason", "warnings", "error"}."""
     return get_agent().run(spec, requirement_id, attempt, attempt_history, previous_rtl)
-
-
-def call_rtl_agent(spec: dict) -> str:
-    """One-shot generation, raw LLM text, with the skills applied (used by agents/pipeline_agent/pipeline.py)."""
-    tools = get_agent().tools
-    version = resolve_vhdl_version(spec)
-    try:
-        skills = tools.skill_loader.load(keep=lambda name: skill_matches_version(name, version))
-    except Exception:
-        skills = {}
-    return tools.generator.generate_raw(spec, skills)
-
-
-from agents.rtl_agent.rtl_generator import parse_rtl_response  # noqa: E402,F401  re-export for agents/pipeline_agent/pipeline.py

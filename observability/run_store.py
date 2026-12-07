@@ -3,14 +3,60 @@
 
 from __future__ import annotations
 
+import functools
 import json
+import logging
 import sqlite3
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 DB_PATH = Path(__file__).resolve().parent / "traces.db"
+
+log = logging.getLogger(__name__)
+
+# How long one save or read waits for another program to let go of
+# traces.db before giving up (SQLite's own default is 5 s). 2026-12-02 run
+# b8139c36: another session copied the 3.6 GB file while the run was saving.
+BUSY_TIMEOUT_SECONDS = 30.0
+
+
+@contextmanager
+def connect(db_path: Path) -> Iterator[sqlite3.Connection]:
+    """Open traces.db, save on success, undo on failure, and ALWAYS close.
+    sqlite3's own `with conn:` saves but never closes: in run b8139c36 a save
+    that failed with "database is locked" stayed half-finished and kept the
+    whole file locked for every later save, the web page and new runs."""
+    conn = sqlite3.connect(db_path, timeout=BUSY_TIMEOUT_SECONDS)
+    conn.row_factory = sqlite3.Row
+    try:
+        yield conn
+        conn.commit()
+    except BaseException:
+        try:
+            conn.rollback()
+        except sqlite3.Error:
+            pass                      # closing below undoes the save anyway
+        raise
+    finally:
+        conn.close()
+
+
+def never_stops_the_run(write):
+    """A note about a run that cannot be saved is written to the server log
+    and the run carries on. Before, the save error ended the run itself: in
+    b8139c36 the RTL worker's notes failed to save and the run died at step 78
+    while the page kept showing "running"."""
+    @functools.wraps(write)
+    def wrapper(*args, **kwargs):
+        try:
+            return write(*args, **kwargs)
+        except sqlite3.Error as e:
+            log.warning("run record not saved (%s): %s", write.__name__, e)
+            return None
+    return wrapper
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS agent_runs (
@@ -90,12 +136,12 @@ class AgentRunStore:
         with self._connect() as conn:
             conn.executescript(_SCHEMA)
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
-        conn.row_factory = sqlite3.Row
-        return conn
+    def _connect(self):
+        return connect(self.db_path)
 
     # ── writes ────────────────────────────────────────────────────────────
+    # create_run / reopen_run still fail loudly: a run that cannot be written
+    # down is not started. Every save made WHILE a run works never stops it.
     def create_run(self, run_id: str, agent_name: str, agent_version: str | None,
                    model: str | None, input: Any) -> None:
         with self._connect() as conn:
@@ -129,6 +175,7 @@ class AgentRunStore:
             ).fetchone()
         return row["id"] if row else None
 
+    @never_stops_the_run
     def finish_run(self, run_id: str, status: str, error: str | None, final_result: Any) -> None:
         now = time.time()
         with self._connect() as conn:
@@ -138,6 +185,7 @@ class AgentRunStore:
                 (status, now, now, error, _dumps(final_result), run_id),
             )
 
+    @never_stops_the_run
     def add_event(self, run_id: str, event_type: str, step: int | None, duration_ms: float | None,
                   status: str | None, data: Any) -> None:
         with self._connect() as conn:
@@ -147,6 +195,7 @@ class AgentRunStore:
                 (str(uuid.uuid4()), run_id, time.time(), event_type, step, duration_ms, status, _dumps(data)),
             )
 
+    @never_stops_the_run
     def add_llm_call(self, run_id: str, step: int, model: str | None, prompt_version: str | None,
                      input: Any, output: Any, input_tokens: int | None, output_tokens: int | None,
                      latency_ms: float, status: str, error: str | None) -> None:
@@ -158,6 +207,7 @@ class AgentRunStore:
                  input_tokens, output_tokens, latency_ms, status, error),
             )
 
+    @never_stops_the_run
     def add_tool_call(self, run_id: str, step: int, tool_name: str, input: Any, output: Any,
                       latency_ms: float, status: str, error: str | None) -> None:
         with self._connect() as conn:

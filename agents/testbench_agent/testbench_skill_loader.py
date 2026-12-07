@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from agents.skill_loader import SkillLoader
+from agents.utils.skill_loader import SkillLoader
 from agents.testbench_agent.state import SKILLS_DIR
 from services.config import REPO_ROOT
 

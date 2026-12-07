@@ -1,0 +1,19 @@
+---
+name: rtl/skills
+description: Added after rtl/system, followed by the loaded rule files (skills/RTL).
+metadata:
+  version: 1
+  used_by: agents/rtl_agent/rtl_generator.py
+template:
+  format:
+    kind: jinja2
+  parser:
+    kind: prompty
+---
+
+
+DESIGN RULES (SKILLS)
+The following rule files were loaded from the project's skills library.
+They are mandatory: forbidden constructs must not appear, required
+patterns and templates must be used.
+

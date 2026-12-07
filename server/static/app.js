@@ -1,4 +1,4 @@
-// server/static/app.js — tiny vanilla-JS UI: agent lab, pipeline, observability viewer
+// server/static/app.js — tiny vanilla-JS UI: agent lab, observability viewer
 
 function $(sel) { return document.querySelector(sel); }
 function $all(sel) { return document.querySelectorAll(sel); }
@@ -29,38 +29,6 @@ function renderSuggestions(listSel, suggestions) {
 
 function formatMs(ms) {
   return ms >= 1000 ? `${(ms / 1000).toFixed(2)} s` : `${Math.round(ms)} ms`;
-}
-
-function renderTimings(listSel, timings) {
-  const list = $(listSel);
-  list.innerHTML = "";
-  const items = timings || [];
-  if (items.length === 0) {
-    const li = document.createElement("li");
-    li.className = "empty";
-    li.textContent = "No step timings recorded.";
-    list.appendChild(li);
-    return;
-  }
-  let total = 0;
-  items.forEach((t) => {
-    total += t.duration_ms || 0;
-    const li = document.createElement("li");
-    const statusLabel = t.status === "interrupted" ? "paused" : t.status || "";
-    li.innerHTML = `
-      <span class="t-step">${escapeHtml(t.step)}</span>
-      <span class="t-status ${escapeHtml(statusLabel)}">${escapeHtml(statusLabel)}</span>
-      <span class="t-ms">${formatMs(t.duration_ms || 0)}</span>`;
-    list.appendChild(li);
-  });
-  const totalLi = document.createElement("li");
-  totalLi.className = "t-total";
-  totalLi.innerHTML = `<span class="t-step">total</span><span class="t-status"></span><span class="t-ms">${formatMs(total)}</span>`;
-  list.appendChild(totalLi);
-}
-
-function renderLint(listSel, lint) {
-  fillLintList($(listSel), lint);
 }
 
 function fillLintList(list, lint) {
@@ -392,8 +360,9 @@ function watchRun(runId, statusEl, buttonEl, agentName) {
   runStream.addEventListener("step", (e) => {
     const ev = JSON.parse(e.data);
     const verb = stopRequested ? "stopping… finishing the current step:" : "running...";
-    statusEl.textContent = `${verb} ${ev.event_type}${ev.data && (ev.data.node || ev.data.stage) ? " " + (ev.data.node || ev.data.stage) : ""}` +
-      (ev.event_type === "llm_call" ? ` — ${ctxText(llmContext(ev))}` : "");
+    const know = ev.event_type === "knowledge";   // the RTL, testbench or test-vector worker asked the knowledge service
+    statusEl.textContent = `${verb} ${know ? KNOWLEDGE_LABEL : ev.event_type}${ev.data && (ev.data.node || ev.data.stage) ? " " + (ev.data.node || ev.data.stage) : ""}` +
+      (ev.event_type === "llm_call" ? ` — ${ctxText(llmContext(ev))}` : "") + (know ? ` — ${knowledgeSummary(ev).brief}` : "");
     redraw();
   });
   runStream.addEventListener("done", (e) => {
@@ -564,6 +533,10 @@ function eventDetail(e) {
     case "agent_input":
     case "agent_output":
     case "state": return orchMetaSummary(e);
+    case "knowledge": {
+      const k = knowledgeSummary(e);
+      return k.brief + (k.secs != null ? ` · ${k.secs.toFixed(1)} s` : "") + (k.question ? ` — ${k.question}` : "");
+    }
     default: return d.agent || d.error || "";
   }
 }
@@ -1192,6 +1165,10 @@ function renderOrchestratorPanel(run) {
       secBody.appendChild(panelLine(`Could not render: ${err.message}`, "status error"));
       secBody.appendChild(copyableCodeBlock(`${key} (raw)`, JSON.stringify(sub, null, 2)));
     }
+    if (key === "rtl" || key === "testbench" || key === "test_vectors") {   // under the status line: was the knowledge service asked for this worker's writes?
+      const mark = knowledgeMarker(run.events, key);
+      if (mark) secBody.insertBefore(mark, secBody.children[1] || null);
+    }
     det.appendChild(secBody);
     add(det);
   });
@@ -1234,12 +1211,17 @@ function eventRow(e, typeLabel, detail) {
   const cls = ["ok", "COMPLETE"].includes(e.status) ? "badge-ok" : ["error", "FAILED"].includes(e.status) ? "badge-error"
     : ["NEEDS_REVIEW", "WAITING_FOR_USER"].includes(e.status) ? "badge-warn"
     : ["stopped", "requested"].includes(e.status) ? "badge-cancelled" : "";
+  // A knowledge service look-up gets its own badge and row tint; the event
+  // carries no duration, so the service's answer time (data.seconds) is shown.
+  const know = e.event_type === "knowledge" ? knowledgeSummary(e) : null;
+  const ms = e.duration_ms != null ? e.duration_ms : know && know.secs != null ? know.secs * 1000 : null;
   tr.innerHTML = `
       <td data-label="#">${e.step ?? ""}</td>
       <td data-label="Event">${escapeHtml(typeLabel || e.event_type)}</td>
-      <td data-label="Detail"><span class="evt-toggle">▸</span>${e.event_type === "llm_call" ? ctxBadgeHtml(e) : ""}<span class="evt-summary">${escapeHtml(detail != null ? detail : eventDetail(e))}</span></td>
+      <td data-label="Detail"><span class="evt-toggle">▸</span>${e.event_type === "llm_call" ? ctxBadgeHtml(e) : ""}${know ? knowledgeBadgeHtml() : ""}<span class="evt-summary${know && know.failed ? " badge-error" : ""}">${escapeHtml(detail != null ? detail : eventDetail(e))}</span></td>
       <td data-label="Status"><span class="${cls}">${escapeHtml(e.status || "")}</span></td>
-      <td data-label="Duration">${e.duration_ms != null ? formatMs(e.duration_ms) : ""}</td>`;
+      <td data-label="Duration">${ms != null ? formatMs(ms) : ""}</td>`;
+  if (know) tr.classList.add("evt-knowledge");
   const k = `${e.event_type}:${e.step}`;
   const n = (evtCtx.seen[k] = (evtCtx.seen[k] || 0) + 1);
   const key = `${evtCtx.run ? evtCtx.run.id : ""}:${k}:${n}`;
@@ -1539,6 +1521,113 @@ function buildOrchMetaDetail(box, e) {
   }
 }
 
+// ── Knowledge service look-ups (event type "knowledge") ──────────────
+// Before every write the RTL worker, the testbench worker and the test-vector
+// worker (before each MATLAB golden model write) ask the knowledge service and
+// record the look-up as one run event (agents/rtl_agent/rtl_knowledge.py,
+// agents/testbench_agent/testbench_knowledge.py, and the test-vector worker's own):
+//   data = { stage, round, question, sent_chars, seconds, error,
+//            found: [{ kind: "known_error" | "example" | "reference", number, title, pages, text }] }
+// `stage` says who asked: "generate_testbench" = the testbench worker,
+// "generate_vectors" = the test-vector worker,
+// "generate_rtl" or none (runs from before the testbench asked) = the RTL worker.
+// `error` set = the service gave no answer and the file was written without it.
+// The found text is file content from another service: it reaches the page
+// only through escapeHtml / textContent, never as markup.
+const KNOWLEDGE_LABEL = "Knowledge service";
+const KNOWLEDGE_ICON = obsSvg('<path d="M8 4.3C6.6 3.3 4.7 2.9 2.5 3.1v8.8c2.2-.2 4.1.2 5.5 1.2 1.4-1 3.3-1.4 5.5-1.2V3.1c-2.2-.2-4.1.2-5.5 1.2zM8 4.3v8.8"/>');   // an open book
+// kind, heading in the detail views, one / many in the one-line summary
+const KNOWLEDGE_KINDS = [
+  ["known_error", "Known errors", "known error", "known errors"],
+  ["example", "Example designs", "example file", "example files"],
+  ["reference", "Reference text", "reference section", "reference sections"],
+];
+function knowledgeBadgeHtml() {
+  return `<span class="know-badge" title="This came from the knowledge service, not from the AI model and not from the rule files">${KNOWLEDGE_ICON}${KNOWLEDGE_LABEL}</span>`;
+}
+function knowledgeFound(e) {
+  const found = (e.data || {}).found;
+  return Array.isArray(found) ? found.filter((f) => f && typeof f === "object") : [];
+}
+// [[heading, items, one, many], ...]: the three kinds in the order the record
+// keeps them, plus "Other" for a kind this page does not know (never dropped).
+function knowledgeGroups(found) {
+  const groups = KNOWLEDGE_KINDS.map(([kind, heading, one, many]) => [heading, found.filter((f) => f.kind === kind), one, many]);
+  const other = found.filter((f) => !KNOWLEDGE_KINDS.some(([kind]) => kind === f.kind));
+  if (other.length) groups.push(["Other", other, "other item", "other items"]);
+  return groups;
+}
+// Which worker asked: key (the result panel it belongs under), the file it
+// writes, and what of its state was sent along with the question.
+function knowledgeWorker(e) {
+  const stage = (e.data || {}).stage;
+  if (stage === "generate_testbench") return { key: "testbench", file: "testbench", state: "spec, current testbench, the problems found in it, the RTL it tests, earlier attempts" };
+  if (stage === "generate_vectors") return { key: "test_vectors", file: "MATLAB golden model", state: "spec, the problems the checks found in the test vectors, the summary of the last model, earlier attempts" };
+  return { key: "rtl", file: "RTL", state: "spec, current RTL, the problems found in it, earlier attempts" };
+}
+// The pieces of a look-up's one-line summary. `brief` is "round 2 · 1 known
+// error, 2 example files, 3 reference sections", "round 2 · nothing found" or,
+// with no answer, "round 2 · not used: <why> (the RTL was written without it)".
+function knowledgeSummary(e) {
+  const d = e.data || {};
+  const failed = Boolean(d.error) || e.status === "error";
+  const counts = knowledgeGroups(knowledgeFound(e)).filter(([, items]) => items.length)
+    .map(([, items, one, many]) => `${items.length} ${items.length === 1 ? one : many}`);
+  const what = failed ? `not used: ${d.error || "no answer"} (the ${knowledgeWorker(e).file} was written without it)` : (counts.join(", ") || "nothing found");
+  const secs = d.seconds != null && Number.isFinite(Number(d.seconds)) ? Number(d.seconds) : null;
+  return { failed, secs, brief: (d.round != null ? `round ${d.round} · ` : "") + what, question: d.question ? String(d.question) : "" };
+}
+// "10.2 Wait statement — pages 120, 121" (an example file has no number and no pages).
+function knowledgeItemTitle(f) {
+  const name = [f.number, f.title].filter((v) => v != null && v !== "").join(" ") || "(no title)";
+  const pages = Array.isArray(f.pages) ? f.pages.join(", ") : f.pages;
+  const one = Array.isArray(f.pages) ? f.pages.length === 1 : typeof f.pages === "number";
+  return name + (pages != null && pages !== "" ? ` — ${one ? "page" : "pages"} ${pages}` : "");
+}
+// One line for the RTL, testbench or test-vector result panel (key "rtl" /
+// "testbench" / "test_vectors"):
+// how many times that worker asked the knowledge service in this run and what
+// its latest write got from it (null: never asked).
+function knowledgeMarker(events, key) {
+  const asked = (events || []).filter((e) => e.event_type === "knowledge" && knowledgeWorker(e).key === key);
+  if (!asked.length) return null;
+  const last = asked[asked.length - 1];   // events come ordered by step
+  const k = knowledgeSummary(last);
+  const p = panelLine("", k.failed ? "status error" : "status");
+  p.innerHTML = knowledgeBadgeHtml() + escapeHtml(`asked ${asked.length} time${asked.length === 1 ? "" : "s"} in this run | latest ${knowledgeWorker(last).file} write: ${k.brief}` +
+    ' | the full text is in the "knowledge" rows of the Timeline');
+  return p;
+}
+// Detail panel of a look-up: the question, how much was sent, then what came
+// back under one heading per kind, every item folded (the texts are long).
+function buildKnowledgeDetail(box, e) {
+  const d = e.data || {};
+  const add = (n) => box.appendChild(n);
+  const k = knowledgeSummary(e), found = knowledgeFound(e), w = knowledgeWorker(e);
+  const head = panelLine("", "evt-head");
+  head.innerHTML = knowledgeBadgeHtml() + escapeHtml(`asked by the ${w.file} worker before the ${w.file} write${d.round != null ? ` of round ${d.round}` : ""}` +
+    (k.secs != null ? ` | took ${k.secs.toFixed(1)} s` : ""));
+  add(head);
+  if (k.failed) add(panelLine(`Not used: ${d.error || "no answer"}. The ${w.file} was written without the knowledge service.`, "status error"));
+  else if (found.length) add(panelLine("The text under the headings below came from the knowledge service — not from the AI model and not from the rule files. " +
+    `It was added to what the AI model was given for this ${w.file} write.`, "status"));
+  else add(panelLine(`Nothing found: the service answered, but had nothing for this ${w.file} write.`, "status"));
+  add(panelLabel("Question"));
+  if (k.question) add(copyableCodeBlock(`what the ${w.file} worker asked`, k.question));
+  else add(panelLine("No question was recorded (the call failed before it was sent).", "status"));
+  if (d.sent_chars != null) add(panelLine(`${Number(d.sent_chars).toLocaleString()} characters were sent in all: the question line plus the ${w.file} worker's state ` +
+    `(${w.state}).`, "status"));
+  if (!found.length) return;
+  knowledgeGroups(found).forEach(([heading, items]) => {
+    add(panelLabel(`${heading} (${items.length})`));
+    if (!items.length) add(panelLine("none", "status"));
+    items.forEach((f) => {
+      const text = String(f.text ?? "");
+      add(collapsedCodeBlock(`${knowledgeItemTitle(f)} — ${text.length.toLocaleString()} characters`, text));
+    });
+  });
+}
+
 function buildEventDetail(e) {
   const d = e.data || {};
   const box = document.createElement("div");
@@ -1595,6 +1684,9 @@ function buildEventDetail(e) {
       case "agent_output":
       case "state":
         buildOrchMetaDetail(box, e);
+        break;
+      case "knowledge":
+        buildKnowledgeDetail(box, e);
         break;
       default:
         break;
@@ -1843,6 +1935,9 @@ function isOrchestratorEvent(e, parent, events) {
     case "agent_input":   // what the orchestrator handed to a helper
     case "agent_output":  // what the helper answered
     case "state": return true; // the orchestrator's notebook before/after
+    // A worker (RTL, testbench or test-vector) asked the knowledge service: recorded without
+    // a path, and never the orchestrator's own (it would close the open call).
+    case "knowledge": return false;
     default: return true; // run_started / run_completed / error / run_resumed
   }
 }
@@ -2670,7 +2765,7 @@ $("#agent-answer-btn").addEventListener("click", async () => {
   }
 });
 
-// ── Example requirements (agent lab + pipeline) ───────────────────────
+// ── Example requirements (agent lab) ─────────────────────────────────
 const EXAMPLE_SPECS = [
   {
     label: "Synchronous FIFO",
@@ -2711,205 +2806,6 @@ const EXAMPLE_SPECS = [
   },
 ];
 
-function renderExampleButtons(rowSel, targetSel) {
-  const row = $(rowSel);
-  EXAMPLE_SPECS.forEach((ex) => {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "example-btn";
-    btn.textContent = ex.label;
-    btn.addEventListener("click", () => {
-      $(targetSel).value = ex.text;
-    });
-    row.appendChild(btn);
-  });
-}
-renderExampleButtons("#pipeline-examples-row", "#pipeline-input");
-
-// ── Pipeline tab ─────────────────────────────────────────────────────
-let currentThreadId = null;
-let reviewShownAt = null;
-
-function resetPipelinePanels() {
-  $("#pipeline-timings-panel").classList.add("hidden");
-  $("#pipeline-review-panel").classList.add("hidden");
-  $("#pipeline-rtl-panel").classList.add("hidden");
-  $("#pipeline-tv-panel").classList.add("hidden");
-  $("#pipeline-tb-panel").classList.add("hidden");
-  $("#pipeline-approve-status").textContent = "";
-  $("#pipeline-approve-status").classList.remove("error");
-}
-
-function fillNotesList(list, notes) {
-  list.innerHTML = "";
-  (notes || []).forEach((n) => {
-    const li = document.createElement("li");
-    li.textContent = n;
-    list.appendChild(li);
-  });
-}
-
-function pipelineBadgeClass(status) {
-  if (status === "COMPLETE") return "badge-ok";
-  if (status === "NEEDS_REVIEW") return "badge-warn";
-  return "badge-error";
-}
-
-// Test-vectors panel: one line when it worked, plain-words fallback otherwise
-// (MATLAB missing is normal — the testbench falls back to hand-written checks).
-function renderPipelineTestVectors(tv) {
-  tv = tv || {};
-  const st = tv.status || "FAILED";
-  const statusEl = $("#pipeline-tv-status");
-  statusEl.textContent = `Status: ${st}`;
-  statusEl.className = `status ${pipelineBadgeClass(st)}`;
-  const metaEl = $("#pipeline-tv-meta");
-  const v = tv.validation || {};
-  const csv = (tv.result && tv.result.csv_file) || "";
-  const csvName = csv ? csv.split(/[\\/]/).pop() : "";
-  if (st === "COMPLETE") {
-    const cols = (v.columns || []).join(", ");
-    metaEl.textContent =
-      `${v.num_vectors ?? "?"} rows, columns: ${cols || "?"}` + (csvName ? ` (${csvName})` : "");
-  } else {
-    const reasons = [tv.error, ...(tv.warnings || []), ...(v.issues || [])].filter(Boolean);
-    metaEl.textContent =
-      "Not generated — the testbench will use hand-written checks instead." +
-      (reasons.length ? ` ${reasons.join(" | ")}` : "");
-  }
-  $("#pipeline-tv-panel").classList.remove("hidden");
-}
-
-function renderPipelineTestbench(tbRes) {
-  tbRes = tbRes || {};
-  const st = tbRes.status || "FAILED";
-  const tb = tbRes.testbench || {};
-  const metaEl = $("#pipeline-tb-meta");
-  metaEl.textContent =
-    `Status: ${st} — Entity: ${tb.entity_name || "?"}` +
-    (tbRes.error ? ` — Error: ${tbRes.error}` : "");
-  metaEl.className = `status ${pipelineBadgeClass(st)}`;
-  $("#pipeline-tb-code").textContent = tb.code || "(no code returned)";
-  renderLint("#pipeline-tb-lint", tbRes.lint);
-  fillNotesList($("#pipeline-tb-notes"), [...(tb.notes || []), ...(tbRes.warnings || [])]);
-  $("#pipeline-tb-panel").classList.remove("hidden");
-}
-
-$("#pipeline-start-btn").addEventListener("click", async () => {
-  const requirementText = $("#pipeline-input").value;
-  const status = $("#pipeline-start-status");
-
-  if (!requirementText.trim()) {
-    status.textContent = "Enter a requirement first.";
-    status.classList.add("error");
-    return;
-  }
-
-  status.classList.remove("error");
-  status.textContent = "Analyzing spec...";
-  $("#pipeline-start-btn").disabled = true;
-  resetPipelinePanels();
-
-  try {
-    const res = await fetch("/api/pipeline/start", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ requirement_text: requirementText }),
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || "Request failed");
-
-    currentThreadId = data.thread_id;
-    if (data.status === "awaiting_review") {
-      $("#pipeline-spec-json").value = JSON.stringify(data.review.spec, null, 2);
-      renderSuggestions("#pipeline-suggestions", data.review.suggestions);
-      renderTimings("#pipeline-timings", data.timings);
-      $("#pipeline-timings-panel").classList.remove("hidden");
-      $("#pipeline-review-panel").classList.remove("hidden");
-      reviewShownAt = performance.now();
-      status.textContent = "Spec ready — review below, then approve.";
-    } else {
-      status.textContent = "Unexpected pipeline status: " + data.status;
-      status.classList.add("error");
-    }
-  } catch (err) {
-    status.textContent = `Error: ${err.message}`;
-    status.classList.add("error");
-  } finally {
-    $("#pipeline-start-btn").disabled = false;
-  }
-});
-
-$("#pipeline-approve-btn").addEventListener("click", async () => {
-  const status = $("#pipeline-approve-status");
-  status.classList.remove("error");
-
-  let spec;
-  try {
-    spec = JSON.parse($("#pipeline-spec-json").value);
-  } catch (err) {
-    status.textContent = "Spec JSON is invalid: " + err.message;
-    status.classList.add("error");
-    return;
-  }
-
-  if (!currentThreadId) {
-    status.textContent = "No pipeline in progress — start one first.";
-    status.classList.add("error");
-    return;
-  }
-
-  status.textContent = "Generating RTL, test vectors and testbench...";
-  $("#pipeline-approve-btn").disabled = true;
-
-  try {
-    const res = await fetch(`/api/pipeline/${currentThreadId}/resume`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ spec }),
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || "Request failed");
-
-    if (data.status === "done") {
-      const rtl = data.rtl || {};
-      $("#pipeline-rtl-meta").textContent =
-        `Entity: ${rtl.entity_name || "?"}`;
-      $("#pipeline-rtl-code").textContent = rtl.code || "(no code returned)";
-      renderLint("#pipeline-rtl-lint", data.lint);
-
-      // Human review time is measured client-side: it's the gap between the
-      // review panel appearing and Approve being clicked.
-      const timings = [...(data.timings || [])];
-      if (reviewShownAt != null) {
-        let insertAt = timings.length;
-        for (let i = timings.length - 1; i >= 0; i--) {
-          if (timings[i].status === "interrupted") { insertAt = i + 1; break; }
-        }
-        timings.splice(insertAt, 0, {
-          step: "human_review (wait)",
-          status: "human",
-          duration_ms: performance.now() - reviewShownAt,
-        });
-      }
-      renderTimings("#pipeline-timings", timings);
-      fillNotesList($("#pipeline-rtl-notes"), rtl.notes);
-      $("#pipeline-rtl-panel").classList.remove("hidden");
-      renderPipelineTestVectors(data.test_vectors);
-      renderPipelineTestbench(data.testbench);
-      status.textContent = "RTL, test vectors and testbench generated.";
-    } else {
-      status.textContent = "Unexpected pipeline status: " + data.status;
-      status.classList.add("error");
-    }
-  } catch (err) {
-    status.textContent = `Error: ${err.message}`;
-    status.classList.add("error");
-  } finally {
-    $("#pipeline-approve-btn").disabled = false;
-  }
-});
-
 // ── Observability tab ────────────────────────────────────────────────
 // Two views. "Run trace": a tree of everything one run did (left) and the
 // selected row's input / output / attributes (right). "All LLM calls": the
@@ -2931,6 +2827,7 @@ const OBS_ICONS = {
   clock: obsSvg('<circle cx="8" cy="9" r="5"/><path d="M8 6.5V9l1.6 1.2M6.5 2h3"/>'),
   copy: obsSvg('<rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 5.5v-2a1 1 0 0 0-1-1h-6a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2"/>'),
   token: obsSvg('<ellipse cx="8" cy="8" rx="5" ry="2.6"/>'),
+  knowledge: KNOWLEDGE_ICON,   // a knowledge service look-up (same book as the timeline badge)
 };
 const OBS_ROLES = {
   system: ["System", "system"], human: ["User", "user"], user: ["User", "user"],
@@ -2939,7 +2836,7 @@ const OBS_ROLES = {
 const OBS_EVENT_NAMES = {
   run_started: "run started", run_completed: "run finished", run_failed: "run failed", run_stopped: "run stopped",
   run_resumed: "run resumed", stop_requested: "stop requested", question: "question to you", answer: "your answer",
-  state: "saved state", error: "error", progress: "progress",
+  state: "saved state", error: "error", progress: "progress", knowledge: KNOWLEDGE_LABEL,
 };
 const OBS_CLAMP_CHARS = 1500, OBS_CLAMP_LINES = 20;
 
@@ -3017,6 +2914,7 @@ function obsBuildTree(run, listRow) {
   const lastAt = [];            // lastAt[d] = latest step row at depth d
   const openTools = new Map();  // "step|tool" -> tool row waiting for its result
   const toolNodes = [];
+  const knowledgeNodes = [];    // knowledge service look-ups, placed after the loop
 
   const parentFor = (path) => {
     if (!Array.isArray(path) || !path.length) return root;
@@ -3105,6 +3003,14 @@ function obsBuildTree(run, listRow) {
         if (e.duration_ms != null) node.durMs = e.duration_ms;
         break;
       }
+      case "knowledge": {   // placed in the tree below, once every step row exists
+        const k = knowledgeSummary(e);
+        knowledgeNodes.push(mk("knowledge", KNOWLEDGE_LABEL, {
+          id: e.id, step: e.step, event: e, ts: e.timestamp, status: e.status, tag: k.brief,
+          durMs: k.secs != null ? k.secs * 1000 : null,
+        }));
+        break;
+      }
       case "agent_input": {
         const node = toolNodes.filter((t) => t.name === d.stage && t.step === e.step).pop() ||
           toolNodes.filter((t) => t.name === d.stage && t.workerInput === undefined).pop();
@@ -3125,6 +3031,31 @@ function obsBuildTree(run, listRow) {
         }));
       }
     }
+  }
+  // A knowledge service look-up happens inside a step (the RTL, testbench or
+  // test-vector worker's write step) but is saved without `data.path`: it goes under the shortest step
+  // whose time span holds it, in time order (before that step's model call).
+  // In a run still going that step's row is not saved yet: then under the
+  // latest tool call still open, else under the run. The worker call it
+  // happened in (a row that starts closed) says how many times it was asked.
+  if (knowledgeNodes.length) {
+    const stepNodes = [];
+    const collect = (n) => n.children.forEach((c) => { if (c.kind === "step") stepNodes.push(c); collect(c); });
+    collect(root);
+    knowledgeNodes.forEach((k) => {
+      let host = null;
+      stepNodes.forEach((s) => {
+        const ms = s.durMs || 0;
+        if (k.ts <= s.ts && k.ts >= s.ts - ms / 1000 - 0.002 && (!host || ms < (host.durMs || 0))) host = s;
+      });
+      if (!host) host = toolNodes.filter((t) => !t.resultEvent && t.ts != null && t.ts <= k.ts).pop() || root;
+      const at = host.children.findIndex((c) => c.ts != null && c.ts > k.ts);
+      host.children.splice(at < 0 ? host.children.length : at, 0, k);
+      k.parent = host;
+      let call = host;
+      while (call && call.kind !== "tool") call = call.parent;
+      if (call) { call.asked = (call.asked || 0) + 1; call.tag = `${KNOWLEDGE_LABEL} asked ${call.asked} time${call.asked === 1 ? "" : "s"}`; }
+    });
   }
   // Saved calls that have no matching event still get a row.
   [...llmRecs.values()].flat().sort((a, b) => a.step - b.step)
@@ -3448,6 +3379,32 @@ function obsSections(n) {
     attrs.push(["Event ID", n.id], ["Step name", n.name], ["Status", n.status],
       ["Duration", n.durMs != null ? obsDur(n.durMs) : null], ["Step number", n.step],
       ["Finished at", obsFullTime(n.ts)], ["Inside", path], ["Rows inside", n.children.length || null]);
+  } else if (n.kind === "knowledge") {
+    // Input: what the RTL, testbench or test-vector worker asked. Output: what the knowledge
+    // service sent back, one heading per kind, every item a closed card (long texts).
+    const k = knowledgeSummary(e), found = knowledgeFound(e), w = knowledgeWorker(e);
+    if (k.question) input.push(obsCard(`Question the ${w.file} worker asked`, "knowledge", k.question, true));
+    if (d.sent_chars != null) input.push(obsNote(`${Number(d.sent_chars).toLocaleString()} characters were sent in all: the question line plus ` +
+      `the ${w.file} worker's state (${w.state}).`));
+    if (k.failed) output.push(obsErrorCard(`Not used: ${d.error || "no answer"}\nThe ${w.file} was written without the knowledge service.`));
+    else output.push(obsNote(found.length
+      ? `Everything below came from the knowledge service — not from the AI model and not from the rule files. It was added to what the AI model was given for this ${w.file} write.`
+      : `Nothing found: the service answered, but had nothing for this ${w.file} write.`));
+    const groups = found.length ? knowledgeGroups(found) : [];
+    groups.forEach(([heading, items]) => {
+      const h = obsNote(`${heading} (${items.length})${items.length ? "" : " — none"}`);
+      h.classList.add("obs-know-head");
+      output.push(h);
+      items.forEach((f) => {
+        const card = obsCard(knowledgeItemTitle(f), "knowledge", String(f.text ?? ""), false);
+        card.classList.add("obs-card-know");
+        output.push(card);
+      });
+    });
+    attrs.push(["Event ID", n.id], ["Came from", KNOWLEDGE_LABEL], ["Stage", d.stage], ["Round", d.round], ["Status", n.status],
+      ["Characters sent", d.sent_chars], ["Time taken", n.durMs != null ? obsDur(n.durMs) : null],
+      ...groups.map(([heading, items]) => [heading, items.length]),
+      ["Step number", n.step], ["Time", obsFullTime(n.ts)]);
   } else {
     const type = e.event_type;
     if (type === "state") {

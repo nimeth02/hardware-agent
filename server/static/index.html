@@ -11,66 +11,11 @@
   <h1>Hardware Agent</h1>
   <nav>
     <button class="tab-btn active" data-tab="agents">Agents</button>
-    <button class="tab-btn" data-tab="pipeline">Pipeline</button>
     <button class="tab-btn" data-tab="observability">Observability</button>
   </nav>
 </header>
 
 <main>
-  <section id="tab-pipeline" class="tab">
-    <div class="panel">
-      <label for="pipeline-input">Requirement text</label>
-      <div id="pipeline-examples-row" class="examples-row"></div>
-      <textarea id="pipeline-input" rows="10" placeholder="Describe the hardware you need..."></textarea>
-      <div class="row">
-        <button id="pipeline-start-btn">Start Pipeline</button>
-        <span id="pipeline-start-status" class="status"></span>
-      </div>
-    </div>
-
-    <div id="pipeline-timings-panel" class="panel hidden">
-      <label>Steps</label>
-      <ul id="pipeline-timings" class="timings-list"></ul>
-    </div>
-
-    <div id="pipeline-review-panel" class="panel hidden">
-      <label>Suggestions</label>
-      <ul id="pipeline-suggestions" class="suggestions-list"></ul>
-      <label>Spec review (edit the JSON if needed, then approve)</label>
-      <textarea id="pipeline-spec-json" rows="16"></textarea>
-      <div class="row">
-        <button id="pipeline-approve-btn">Approve &amp; Generate</button>
-        <span id="pipeline-approve-status" class="status"></span>
-      </div>
-    </div>
-
-    <div id="pipeline-rtl-panel" class="panel hidden">
-      <label>Generated RTL</label>
-      <p id="pipeline-rtl-meta" class="status"></p>
-      <pre id="pipeline-rtl-code" class="result-box code-block"></pre>
-      <label>Lint</label>
-      <ul id="pipeline-rtl-lint" class="suggestions-list"></ul>
-      <label>Notes</label>
-      <ul id="pipeline-rtl-notes"></ul>
-    </div>
-
-    <div id="pipeline-tv-panel" class="panel hidden">
-      <label>Test vectors</label>
-      <p id="pipeline-tv-status" class="status"></p>
-      <p id="pipeline-tv-meta" class="status"></p>
-    </div>
-
-    <div id="pipeline-tb-panel" class="panel hidden">
-      <label>Testbench</label>
-      <p id="pipeline-tb-meta" class="status"></p>
-      <pre id="pipeline-tb-code" class="result-box code-block"></pre>
-      <label>Lint</label>
-      <ul id="pipeline-tb-lint" class="suggestions-list"></ul>
-      <label>Notes</label>
-      <ul id="pipeline-tb-notes"></ul>
-    </div>
-  </section>
-
   <section id="tab-agents" class="tab active">
     <div class="row" style="margin-top:0">
       <div class="row" style="margin-top:0">

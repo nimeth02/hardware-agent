@@ -9,10 +9,10 @@ from dataclasses import dataclass
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
-from agents.json_utils import extract_json
+from agents.utils.json_utils import extract_json
 from agents.simulation_agent.state import MAX_SIM_RERUNS, AGENT_NAME, Action
 from observability.callback import ObservabilityCallbackHandler
-from prompts.simulation_agent_prompt import SIMULATION_DECISION_PROMPT
+from prompts.library import get_prompt
 from services.llm_client import get_llm
 
 
@@ -35,7 +35,7 @@ class SimulationDecider:
     def decide(self, summary: dict) -> Decision:
         handler = ObservabilityCallbackHandler(source=AGENT_NAME)
         response = self.llm.invoke(
-            [SystemMessage(content=SIMULATION_DECISION_PROMPT), HumanMessage(content=json.dumps(summary, indent=2))],
+            [SystemMessage(content=get_prompt("simulation/decision")), HumanMessage(content=json.dumps(summary, indent=2))],
             config={"callbacks": [handler]},
         )
         return self.parse(response.content, summary)

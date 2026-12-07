@@ -213,8 +213,3 @@ def run_spec_analysis(spec_text: str) -> dict:
 def resume_spec_analysis(session_id: str, answer: str) -> dict:
     """Feed the user's answer to a WAITING_FOR_USER session and continue it."""
     return get_agent().resume(session_id, answer)
-
-
-def call_spec_analyzer(spec_text: str) -> str:
-    """One-shot spec generation, raw LLM text (used by agents/pipeline_agent/pipeline.py)."""
-    return get_agent().tools.generator.generate_raw(spec_text)

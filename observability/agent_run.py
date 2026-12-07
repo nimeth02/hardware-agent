@@ -43,6 +43,7 @@ class EventType(str, Enum):
     STATE = "state"                    # orchestrator's state (notebook) before and after a step
     QUESTION = "question"              # a running orchestrator is waiting for the user's answer
     ANSWER = "answer"                  # the user's answer reached the waiting orchestrator
+    KNOWLEDGE = "knowledge"            # an agent asked the knowledge service: the question and what came back
 
 
 class RunFinished(Exception):

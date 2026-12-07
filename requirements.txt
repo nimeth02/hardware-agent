@@ -12,3 +12,4 @@ pytest
 streamlit
 httpx
 pandas
+prompty[jinja2]>=2.1,<3

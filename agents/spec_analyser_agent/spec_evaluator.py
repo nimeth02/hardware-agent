@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import re
 
-from agents.vhdl_version import SPEC_FIELD, SUPPORTED_VERSIONS, normalize_version
+from agents.utils.vhdl_version import SPEC_FIELD, SUPPORTED_VERSIONS, normalize_version
 
 # A plain number ("8"), a range ("[7:0]", "[N-1:0]"), or a symbolic width
 # ("N", "DATA_WIDTH", "N+1") — generics/parameters are legitimate in VHDL.

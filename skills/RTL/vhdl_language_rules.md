@@ -229,6 +229,12 @@ Consequences that cause real bugs:
 - Qualified expression `type_mark'(expr)` states the type when the context
   cannot (7.3.4). Use it for ambiguous overloaded calls
   (`f(std_logic_vector'("0101"))`). Note the apostrophe and parentheses.
+- Never write an operator with a literal or a single bit DIRECTLY inside a
+  conversion: `unsigned(a & "0")`, `unsigned(bit_a & bit_b)`. A conversion
+  accepts several types, so the compiler cannot choose the `&`
+  (`found '4' definitions of operator "&"`; this is NOT a missing
+  conversion). Qualify it, `unsigned'(a & "0")`, or assign the result to
+  a declared signal or variable first and convert that name.
 - A 1-bit std_logic is NOT a vector: `slv(0)` is std_logic, `slv(0 downto 0)`
   is a 1-bit vector. `x <= sig;` where x is a vector and sig a bit is a type
   mismatch; assign `x(0) <= sig;`. Make a one-bit vector with an aggregate

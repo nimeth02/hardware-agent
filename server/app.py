@@ -1,14 +1,12 @@
-# server/app.py — FastAPI backend: spec-analysis query endpoint,
-# spec -> human review -> RTL -> test vectors -> testbench pipeline, and the observability API.
+# server/app.py — FastAPI backend: spec-analysis query endpoint, the single-agent
+# lab (incl. the orchestrator), and the observability API.
 #
 # Serves the static HTML/JS UI from server/static/ and exposes:
 #   POST /api/analyze                  run the spec analyzer alone, return the result
-#   POST /api/pipeline/start           start the spec->RTL->test vectors->testbench pipeline; pauses for human review
-#   POST /api/pipeline/{id}/resume     submit the reviewed/edited spec, run RTL, test vectors and testbench generation
-#   GET  /api/traces                   list recorded LLM call traces (newest first)
+#   GET  /api/traces                  list recorded LLM call traces (newest first)
 #   GET  /api/traces/{id}              full detail for one trace
 #   GET  /api/agent-runs/{id}/errors   every error a run recorded, by requirement and step
-#   GET  /api/steps/{run_id}           per-node step timings for a run (pipeline thread_id or analyze run)
+#   GET  /api/steps/{run_id}           per-node step timings for a run (analyze run)
 #
 # Run with: uvicorn server.app:app --reload
 
@@ -27,7 +25,6 @@ from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from agents.pipeline_agent.pipeline import resume_pipeline, start_pipeline
 from agents.registry import AGENTS, describe_agents
 from agents.spec_analyser_agent.spec_analyzer_agent import resume_spec_analysis, run_spec_analysis
 from observability.agent_run import STOP_MESSAGE, RunStatus, RunStopped, observe_run, request_stop
@@ -86,31 +83,6 @@ def analyze_answer(session_id: str, req: AnalyzeAnswerRequest) -> AnalyzeRespons
     except ValueError as e:  # unknown session, or not waiting for an answer
         raise HTTPException(status_code=409, detail=str(e)) from e
     return AnalyzeResponse(**result, run_id=run_id, timings=steps.steps)
-
-
-class PipelineStartRequest(BaseModel):
-    requirement_text: str
-
-
-class PipelineResumeRequest(BaseModel):
-    spec: dict
-
-
-@app.post("/api/pipeline/start")
-def pipeline_start(req: PipelineStartRequest) -> dict:
-    if not req.requirement_text.strip():
-        raise HTTPException(status_code=400, detail="requirement_text must not be empty")
-    thread_id = str(uuid.uuid4())
-    with observe_steps(thread_id):
-        result = start_pipeline(thread_id, req.requirement_text)
-    return {**result, "timings": list_steps(thread_id)}
-
-
-@app.post("/api/pipeline/{thread_id}/resume")
-def pipeline_resume(thread_id: str, req: PipelineResumeRequest) -> dict:
-    with observe_steps(thread_id):
-        result = resume_pipeline(thread_id, req.spec)
-    return {**result, "timings": list_steps(thread_id)}
 
 
 @app.get("/api/steps/{run_id}")

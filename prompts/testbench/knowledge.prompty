@@ -1,0 +1,28 @@
+---
+name: testbench/knowledge
+description: Added, followed by what the knowledge service found, on every testbench write it returned something for. Comes before the streaming and closed-loop hints.
+metadata:
+  version: 1
+  used_by: agents/testbench_agent/testbench_generator.py
+  notes: The knowledge service is given the testbench worker's state (agents/testbench_agent/testbench_knowledge.py). This piece comes before the streaming and closed-loop hints, which are rules for this very spec and stay the last word.
+template:
+  format:
+    kind: jinja2
+  parser:
+    kind: prompty
+---
+
+
+KNOWLEDGE
+The text below was looked up for this request by the knowledge service.
+It was given the specification, the RTL under test, the current testbench
+(if any) and the problems found in it. The text holds any of: known errors
+(message, cause, fix), files of earlier designs that do a similar job
+(their testbenches among them), and sections of the VHDL standard and the
+Vivado user guides. Use it to write this testbench correctly and, when
+"lint_issues" are given, to find their cause and fix. It is reference
+material, not a second specification: code in it comes from other
+designs, so never copy their entity, port names, widths, file names or
+expected values. Where it disagrees with the spec, the TESTBENCH RULES or
+any other instruction in this message, those win.
+

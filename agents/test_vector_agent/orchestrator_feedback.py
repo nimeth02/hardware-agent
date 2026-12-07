@@ -15,7 +15,7 @@
 
 from __future__ import annotations
 
-from prompts.test_vector_agent_prompt import TEST_VECTOR_RETRY_ADDENDUM
+from prompts.library import get_prompt
 
 
 def has_feedback(attempt: int, attempt_history: list[dict] | None) -> bool:
@@ -28,7 +28,7 @@ def has_feedback(attempt: int, attempt_history: list[dict] | None) -> bool:
 def feedback_rules(attempt: int) -> str:
     """The extra rules text for the system prompt when there is feedback:
     which attempt this is and how to read the attempt_history."""
-    return TEST_VECTOR_RETRY_ADDENDUM.replace("{ATTEMPT}", str(attempt))
+    return get_prompt("test_vector/retry", ATTEMPT=attempt)
 
 
 def feedback_inputs(attempt_history: list[dict]) -> dict:

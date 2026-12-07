@@ -1,0 +1,15 @@
+---
+name: testbench/streaming_no_m_tready
+description: One WIRES line of testbench/streaming_hint, used when the spec has no m_axis_tready wire.
+metadata:
+  version: 1
+  used_by: agents/testbench_agent/testbench_generator.py
+template:
+  format:
+    kind: jinja2
+  parser:
+    kind: prompty
+---
+- This spec has NO m_axis_tready port: keep the example's guard
+  `if dut_m_axis_tvalid = '1' then` and do not declare, drive or read
+  m_axis_tready anywhere (it does not exist, so it does not compile).

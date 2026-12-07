@@ -99,6 +99,10 @@ class OrchestratorState(AgentState, total=False):
     # --- per-helper control (one record per Stage value that has run) ---
     stages: dict[str, StageRecord]
 
+    # --- what is in the project folder and what has passed a simulation (passed.py) ---
+    written: dict | None          # set by write_project: {"rtl_id", "attempts"} of what the folder holds
+    passed: dict | None           # set by a simulation that passed: {"rtl", "attempts"}; the RTL can be put back
+
     # --- manager control / reporting ---
     status: str                   # an OrchestratorStatus value
     iteration: int                # tool calls made so far; compared with MAX_ITERATIONS
@@ -125,6 +129,8 @@ def initial_state(requirement_text: str, requirement_id: str) -> OrchestratorSta
         "simulation": None,
         "implementation": None,
         "stages": {},
+        "written": None,
+        "passed": None,
         "status": OrchestratorStatus.RUNNING.value,
         "iteration": 0,
         "current_stage": None,

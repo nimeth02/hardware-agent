@@ -10,10 +10,10 @@ from dataclasses import dataclass
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
-from agents.json_utils import extract_json
+from agents.utils.json_utils import extract_json
 from agents.test_vector_agent.state import AGENT_NAME, Action
 from observability.callback import ObservabilityCallbackHandler
-from prompts.test_vector_agent_prompt import TEST_VECTOR_DECISION_PROMPT
+from prompts.library import get_prompt
 from services.llm_client import get_llm
 
 
@@ -37,7 +37,7 @@ class TestVectorDecider:
         """decider_input: dto.decider_input_dto(state)."""
         handler = ObservabilityCallbackHandler(source=AGENT_NAME)
         response = self.llm.invoke(
-            [SystemMessage(content=TEST_VECTOR_DECISION_PROMPT), HumanMessage(content=json.dumps(decider_input, indent=2))],
+            [SystemMessage(content=get_prompt("test_vector/decision")), HumanMessage(content=json.dumps(decider_input, indent=2))],
             config={"callbacks": [handler]},
         )
         return self.parse(response.content, decider_input)

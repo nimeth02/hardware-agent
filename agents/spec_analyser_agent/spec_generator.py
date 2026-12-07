@@ -7,11 +7,11 @@ import json
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
-from agents.json_utils import extract_json
+from agents.utils.json_utils import extract_json
 from agents.spec_analyser_agent.state import AGENT_NAME
-from agents.vhdl_version import with_vhdl_version
+from agents.utils.vhdl_version import with_vhdl_version
 from observability.callback import ObservabilityCallbackHandler
-from prompts.spec_analyzer_prompt import SPEC_ANALYZER_SYSTEM_PROMPT, SPEC_CLARIFICATION_ADDENDUM
+from prompts.library import get_prompt
 from services.llm_client import get_llm
 
 
@@ -27,7 +27,7 @@ def parse_spec_response(raw: str) -> dict:
             "ambiguities": ["Spec analyzer did not return valid JSON.", str(raw)[:500]],
         }
     # Every downstream agent reads the edition from the spec; fill the
-    # default here so none of them has to guess (agents/vhdl_version.py).
+    # default here so none of them has to guess (agents/utils/vhdl_version.py).
     return with_vhdl_version(spec)
 
 
@@ -48,7 +48,7 @@ class SpecGenerator:
     def generate_raw(self, request: str, feedback: list[str] | None = None,
                      previous_spec: dict | None = None) -> str:
         refining = bool(feedback) or previous_spec is not None
-        system = SPEC_ANALYZER_SYSTEM_PROMPT + (SPEC_CLARIFICATION_ADDENDUM if refining else "")
+        system = get_prompt("spec/system") + (get_prompt("spec/clarification") if refining else "")
         if refining:
             user = json.dumps(
                 {"original_request": request, "previous_spec": previous_spec, "user_answers": feedback or []},

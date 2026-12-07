@@ -10,6 +10,7 @@
   --warn: #c98a00;
   --cancelled: #6b4fd8;
   --code-bg: #f8fafc;
+  --knowledge: #0e7490; /* everything that came from the knowledge service */
 }
 
 * { box-sizing: border-box; }
@@ -312,6 +313,28 @@ tr.orch-nested.evt-inner td:first-child, tr.orch-nested.evt-inner td:nth-child(2
 }
 .ctx-badge.ctx-warn { border-color: var(--warn); background: #fff6e0; color: #8a5f00; }
 .ctx-badge.ctx-high { border-color: var(--error); background: #fde8e8; color: #a12b2b; font-weight: 600; }
+/* Knowledge service look-ups (event type "knowledge"): a filled pill with a
+   book icon and a light row tint, so what came from the knowledge service
+   stands apart from model calls (ctx pill) and tool calls. */
+.know-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-right: 6px;
+  padding: 0 8px;
+  border-radius: 9px;
+  background: var(--knowledge);
+  color: #fff;
+  font-family: -apple-system, Segoe UI, Roboto, sans-serif;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 16px;
+  vertical-align: 1px;
+  white-space: nowrap;
+}
+tr.evt-knowledge { background: color-mix(in srgb, var(--knowledge) 7%, transparent); }
+tr.evt-knowledge .evt-summary { max-width: calc(100% - 150px); }
+tr.evt-knowledge.evt-open .evt-summary { vertical-align: top; }
 .evt-summary {
   display: inline-block;
   max-width: calc(100% - 18px);
@@ -361,7 +384,7 @@ table.state-diff td pre { margin: 0; max-height: 220px; overflow: auto; white-sp
   tr.evt-inner td:first-child, tr.evt-inner td:nth-child(2), tr.orch-nested.evt-inner td:first-child, tr.orch-nested.evt-inner td:nth-child(2) { padding-left: 10px; }
   tr.evt-inner td:first-child, tr.evt-detail.evt-inner > td, tr.orch-group.evt-inner-group td:first-child { box-shadow: none; }
   tr.evt-inner, tr.orch-group.evt-inner-group { box-shadow: inset 4px 0 0 var(--inner-color); }
-  .evt-summary { max-width: 100%; }
+  .evt-summary, tr.evt-knowledge .evt-summary { max-width: 100%; }
 }
 /* Implementation metrics: a compact, non-clickable key/value table. */
 .metrics-table { width: auto; min-width: 280px; margin-top: 6px; }
@@ -390,20 +413,6 @@ table.state-diff td pre { margin: 0; max-height: 220px; overflow: auto; white-sp
   color: var(--muted);
   margin-bottom: 4px;
 }
-
-#pipeline-spec-json {
-  font-family: ui-monospace, Consolas, monospace;
-  font-size: 12px;
-}
-
-#pipeline-rtl-notes {
-  margin: 0;
-  padding-left: 20px;
-  font-size: 13px;
-  color: var(--muted);
-}
-
-#pipeline-rtl-notes li { margin-bottom: 4px; }
 
 .suggestions-list {
   margin: 0 0 14px 0;
@@ -439,30 +448,6 @@ select {
 }
 
 details.msg-block summary { cursor: pointer; font-family: -apple-system, Segoe UI, Roboto, sans-serif; font-size: 13px; }
-
-.timings-list {
-  margin: 0 0 14px 0;
-  padding: 0;
-  list-style: none;
-  font-size: 13px;
-}
-
-.timings-list li {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 6px 10px;
-  border-bottom: 1px solid var(--border);
-}
-
-.timings-list .t-step { flex: 1; font-family: ui-monospace, Consolas, monospace; }
-.timings-list .t-status { width: 70px; font-size: 12px; color: var(--muted); }
-.timings-list .t-status.ok { color: var(--ok); }
-.timings-list .t-status.error { color: var(--error); }
-.timings-list .t-status.paused { color: var(--accent); }
-.timings-list .t-ms { width: 90px; text-align: right; font-family: ui-monospace, Consolas, monospace; }
-.timings-list .t-total { font-weight: 600; border-bottom: none; }
-.timings-list .empty { color: var(--muted); border-bottom: none; }
 
 /* ── Errors for the FPGA engineer ── */
 .errors-panel { margin-top: 12px; border: 1px solid var(--border); border-left: 4px solid var(--error); border-radius: 6px; padding: 12px; background: var(--panel); }
@@ -582,6 +567,9 @@ main:has(> #tab-observability.active) { max-width: 1700px; }
 .obs-ico-system { background: var(--muted); }
 .obs-ico-reason { background: color-mix(in srgb, var(--obs-llm) 22%, var(--panel)); color: #b45309; }
 .obs-ico-event { background: transparent; color: var(--muted); border: 1px solid var(--border); }
+/* Knowledge service look-up: its own icon colour and name colour in the tree. */
+.obs-ico-knowledge { background: var(--knowledge); }
+.obs-k-knowledge .obs-name { color: var(--knowledge); font-weight: 600; }
 .obs-ico-lg { width: 24px; height: 24px; }
 .obs-chev {
   flex: none; background: transparent; color: var(--muted); border: none; padding: 0 6px;
@@ -635,6 +623,9 @@ main:has(> #tab-observability.active) { max-width: 1700px; }
 .obs-more { background: transparent; color: var(--accent); border: none; padding: 4px 0; font-size: 12px; }
 .obs-note { margin: 0 0 8px 12px; font-size: 13px; color: var(--muted); }
 .obs-card-body .obs-note { margin-left: 0; }
+/* What the knowledge service sent back: one heading per kind, long titles wrap. */
+.obs-note.obs-know-head { margin-top: 14px; font-weight: 600; color: var(--text); }
+.obs-card-know .obs-role { white-space: normal; overflow-wrap: anywhere; }
 .obs-call { margin-top: 10px; }
 .obs-call-head { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; }
 .obs-call > .obs-kv, .obs-call > .obs-note, .obs-reasoning { margin-left: 30px; }
